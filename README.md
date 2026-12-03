@@ -18,6 +18,10 @@ quota share one signed-64-bit `overflow` counter.  This version adds:
 - **Cumulative `snapshot().retired`** (sum of all retired ending counts) and
   `snapshot().total = active series + overflow + retired`, in arbitrary Python
   precision.
+- **Crash-safe collector handoff**: `source.handoff_to(target)` seals the
+  retiring source, merges its final ledger into the target exactly once across
+  retries and process exits, then keeps the source readable but permanently
+  unwritable.
 
 The original `Counter(path, limit)`, `observe`, `snapshot`, `Snapshot(series,
 overflow)` construction/comparison and the `demo.py` output are unchanged.
@@ -30,6 +34,7 @@ label.  Upgrade only after all old-version processes have stopped.
 ```sh
 python3 -B -m unittest -v test_cardinality   # legacy behavior regression
 python3 -B -m unittest -v test_scrape_contract
+python3 -B -m unittest -v test_handoff_contract
 python3 -B demo.py
 python3 -B scrape_walkthrough.py            # concise live numbers
 python3 -B scrape_walkthrough.py --scale    # also 16,384-label heap/disk probe (~40s)
@@ -124,6 +129,109 @@ and page reads keep working.  Recovery is collector-driven:
 after the details are acknowledged and discarded from the frame tables;
 `Snapshot.total` remains the exact sum of active series, overflow and retired
 totals.
+
+## Decommissioning a collector: `handoff_to`
+
+When one of several collection processes on the same machine is retired, its
+final cumulative ledger is merged into a still-running database without ever
+copying or moving either file:
+
+```python
+from cardinality import Counter, HandoffError
+
+source = Counter("metrics-old.db", limit=4)   # the process being retired
+target = Counter("metrics.db", limit=3)       # still receiving observations
+
+try:
+    applied = source.handoff_to(target)
+except HandoffError as exc:
+    ...   # see the reason table below
+```
+
+The source moves through three persisted states, so any process exit is
+recoverable by simply re-calling the **same** method:
+
+1. **active** — normal collection.  The call first checks that no scrape work is
+   outstanding (no unconfirmed frame, no retired generation that a frame has not
+   confirmed yet).  If anything is pending it raises
+   `HandoffError(reason="source_scrape_pending")` and the source stays fully
+   writable; finish and ack the current frame, then retry.
+2. **frozen** — the source is sealed in its own committed transaction that
+   contains every count committed so far, and the one target it may ever merge
+   into is recorded.  `observe`, `rotate` and `begin_scrape` now raise
+   `HandoffError(reason="source_frozen")`, even through handles that were
+   already open in another process; `snapshot()` stays readable.  A writer that
+   races the freeze either commits first and is included, or is refused.
+3. **closed** — after the target merge commits, the source is permanently
+   unwritable (`HandoffError(reason="source_closed")`) but remains open for
+   `snapshot()` reads as the decommissioned ledger archive.
+
+### When to retry the same target, and when not to
+
+- **Always retry the same `target`** after a process exit, a `before_apply` /
+  `after_apply` exception, or any transient failure.  The handoff is keyed by a
+  persistent database identity: the target merge is idempotent and happens at
+  most once.  The call returns `True` only when *that* call performed the
+  merge; it returns `False` when the merge was already present (the call just
+  observed it or finished closing the source).
+- **Never point a frozen/closed source at a different target** — that raises
+  `HandoffError(reason="target_conflict")` and changes neither database.  This
+  survives closing and reopening every process.
+
+### Target accounting (one atomic transaction)
+
+For each active source label: a label already active on the target accumulates
+onto the target's **existing generation**; the remaining labels compete for the
+free slots in **UTF-8 byte order**, and admitted ones keep their original count
+(zero included) under a fresh target generation.  Labels that do not fit, plus
+the source's `overflow`, are added to the target `overflow`.  The source's
+cumulative `retired` is added to the target's cumulative `retired` at arbitrary
+precision, but creates no retired detail, scrape row, backlog entry or slot.
+
+A target already holding an open frame keeps serving that frame's frozen,
+pre-merge contents; only a frame opened after the merge shows the new values.
+Independent target `observe`/`rotate`/scrape activity continues normally, and
+the merge is judged against the target state as of its own commit — so
+`snapshot().total` grows by exactly the source's final `total`.
+
+If any target active count or the shared `overflow` would exceed the signed
+64-bit ceiling, the call raises
+`HandoffError(reason="target_count_overflow")`: the target transaction rolls
+back with no count, generation or scrape change (no partial apply), and the
+source is returned to the writable **active** state.
+
+### Recovering writes after a target rejection
+
+```python
+try:
+    source.handoff_to(target)
+except HandoffError as exc:
+    if exc.reason == "target_count_overflow":
+        # Nothing was applied; the source is writable again.  Fix the target
+        # (e.g. rotate/retire the saturated series, or choose a roomier target)
+        # and re-issue the handoff — counts added after the rejection are
+        # included in the next attempt.
+        source.observe("api", 1)
+    elif exc.reason == "target_inflow_full":
+        # The target already merged 64 distinct sources; the source is likewise
+        # writable again.  Pick a different target database.
+        ...
+```
+
+### Callbacks
+
+`before_apply()` runs at most once, only on the call whose freeze commit first
+persisted, before any target application; a same-target retry never reruns it.
+`after_apply()` runs only on the call that actually applied the merge, after it
+is publicly visible and while the source is still non-writable.  Both run
+outside any database transaction and hold no locks (so independent processes
+can keep working), and must not touch these databases; an exception propagates
+as itself and a same-target retry continues the handoff.
+
+Handoff is available for limits `0..16384` on both libraries; larger legacy
+quotas keep the pre-handoff API.  Passing the instance itself as the target or
+an unsupported quota raises `ValueError`.  Upgrade only after all old-version
+processes have stopped.
 
 ## Concurrency and the cut callback
 

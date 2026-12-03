@@ -10,13 +10,24 @@
 #   Counter.ack_scrape(frame_id) -> bool
 #   Snapshot.retired / Snapshot.total (retired included)
 #   ScrapeError with a .reason attribute.
+# New in this version:
+#   Counter.handoff_to(target, *, before_apply=None, after_apply=None)
+#   HandoffError with a .reason attribute.
 #
 # All state lives in one local SQLite database; only the Python standard library
 # is used.  Every write entry point takes a short BEGIN IMMEDIATE transaction;
 # sequence numbers (generations and frame ids) are allocated inside that
 # transaction, so a failed call never consumes an id or mutates counts.
+#
+# Handoff state is fully persisted.  A sealed ('frozen') source keeps every
+# previously committed count and rejects writes; once the target commits the
+# single merge the source becomes permanently 'closed' but stays readable.
+# Retrying the same (source, target) pair after any process exit converges to
+# the same business result and applies the target merge at most once.
 
+import os
 import sqlite3
+import uuid
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 
@@ -26,6 +37,11 @@ MAX_GENERATION = MAX_COUNT     # generations and frame ids are positive int64
 RETIREMENT_BACKLOG_LIMIT = 64  # unreleased retired generations kept per library
 MAX_PAGE_SIZE = 64
 MAX_LABEL_BYTES = 128
+# Handoff support is only part of the API for the documented quota band.
+# Larger legacy limits keep the pre-handoff API behavior.
+HANDOFF_LIMIT_MAX = 16384
+# At most this many distinct source databases may merge into one target.
+TARGET_INFLOW_LIMIT = 64
 
 
 class ScrapeError(Exception):
@@ -36,6 +52,29 @@ class ScrapeError(Exception):
       'incomplete_frame'       - the final page has not been delivered
       'unknown_frame'          - frame id is not the current/open or last acked
       'retirement_backlog_full'- 64 unreleased retired generations already kept
+    """
+
+    def __init__(self, reason, message=None):
+        self.reason = reason
+        super().__init__(message or reason)
+
+
+class HandoffError(Exception):
+    """A handoff protocol violation.
+
+    ``reason`` is one of:
+      'source_scrape_pending'  - the source has an unconfirmed frame or
+                                 retired detail that no frame has confirmed yet
+      'source_frozen'          - the source is sealed for an in-progress
+                                 handoff; observe/rotate/begin_scrape are refused
+      'source_closed'          - the source handoff completed; every write
+                                 entry is permanently refused
+      'target_conflict'        - a frozen/closed source may only talk to the
+                                 same persisted target identity
+      'target_count_overflow'  - a target count or its shared overflow would
+                                 exceed the signed 64-bit ceiling; nothing was
+                                 applied and the source is writable again
+      'target_inflow_full'     - the target already merged 64 distinct sources
     """
 
     def __init__(self, reason, message=None):
@@ -76,6 +115,7 @@ class Counter:
         if type(limit) is not int or isinstance(limit, bool) or not 0 <= limit <= MAX_COUNT:
             raise ValueError('limit must be a nonnegative integer')
         self.path, self.limit = path, limit
+        self._identity = None
         with self._db(write=True) as db:
             db.execute('CREATE TABLE IF NOT EXISTS policy (id INTEGER PRIMARY KEY CHECK(id=1), '
                        'series_limit INTEGER NOT NULL, overflow INTEGER NOT NULL)')
@@ -148,6 +188,51 @@ class Counter:
                        'cursor INTEGER NOT NULL, '
                        'PRIMARY KEY (frame_id, cursor))')
 
+            # Persistent handoff identity of *this* database.  Generated once
+            # and never reused by another file, so a target can tell distinct
+            # sources apart even if they are opened under different paths.
+            db.execute('CREATE TABLE IF NOT EXISTS db_identity ('
+                       'id INTEGER PRIMARY KEY CHECK(id=1), '
+                       'identity TEXT NOT NULL)')
+            if db.execute('SELECT identity FROM db_identity').fetchone() is None:
+                db.execute('INSERT INTO db_identity (id, identity) VALUES (1, ?)',
+                           (uuid.uuid4().hex,))
+
+            # The single handoff lifecycle row of a source database:
+            #   active - normal collection, writes allowed
+            #   frozen - sealed for an in-progress handoff, writes refused,
+            #            all committed counts are part of the handoff
+            #   closed - target merge confirmed; writes permanently refused,
+            #            snapshots remain available as the decommissioned ledger
+            # target_identity/target_path pin the only target this handoff may
+            # touch; pre_apply_done means before_apply has already run (or was
+            # scheduled in the freeze commit) and must never run again.
+            db.execute('CREATE TABLE IF NOT EXISTS handoff_state ('
+                       'id INTEGER PRIMARY KEY CHECK(id=1), '
+                       "state TEXT NOT NULL CHECK(state IN ('active','frozen','closed')), "
+                       'target_identity TEXT, '
+                       'target_path TEXT, '
+                       'pre_apply_done INTEGER NOT NULL DEFAULT 0)')
+            db.execute('INSERT OR IGNORE INTO handoff_state '
+                       "(id, state, target_identity, target_path, pre_apply_done) "
+                       "VALUES (1, 'active', NULL, NULL, 0)")
+
+            # Target side: one row per distinct source that has merged in.
+            # Its presence is the durable exactly-once marker, so concurrent or
+            # post-restart retries of the same source never apply twice.
+            db.execute('CREATE TABLE IF NOT EXISTS handoff_inflows ('
+                       'source_identity TEXT PRIMARY KEY, '
+                       'source_path TEXT NOT NULL)')
+
+            # Cumulative retired totals absorbed from sources.  Stored as a
+            # decimal text value so the arbitrary-precision aggregate is not
+            # clamped to a 64-bit integer; one scalar row is sufficient.
+            db.execute('CREATE TABLE IF NOT EXISTS handoff_retired ('
+                       'id INTEGER PRIMARY KEY CHECK(id=1), '
+                       'value TEXT NOT NULL)')
+            db.execute('INSERT OR IGNORE INTO handoff_retired (id, value) '
+                       "VALUES (1, '0')")
+
     @contextmanager
     def _db(self, *, write=False):
         # timeout gives concurrent processes a short busy-retry window; every
@@ -172,6 +257,23 @@ class Counter:
         db.execute('UPDATE meta SET value=? WHERE key=?', (nxt, key))
         return nxt
 
+    def _identity_value(self, db):
+        # Cached per process; the value itself never changes on disk.
+        if self._identity is None:
+            self._identity = db.execute(
+                'SELECT identity FROM db_identity WHERE id=1').fetchone()[0]
+        return self._identity
+
+    def _require_writable(self, db):
+        """Guard for source-side write entries while a handoff is in flight."""
+        state = db.execute(
+            'SELECT state FROM handoff_state WHERE id=1').fetchone()[0]
+        if state == 'frozen':
+            raise HandoffError('source_frozen')
+        if state == 'closed':
+            raise HandoffError('source_closed')
+        return state
+
     def observe(self, label, increment=1):
         """Attribute an increment to an active series, else to shared overflow.
 
@@ -183,6 +285,7 @@ class Counter:
         if type(increment) is not int or isinstance(increment, bool) or not 1 <= increment <= MAX_COUNT:
             raise ValueError('invalid increment')
         with self._db(write=True) as db:
+            self._require_writable(db)
             row = db.execute('SELECT count FROM counters WHERE label=?', (label,)).fetchone()
             if row is not None:
                 db.execute('UPDATE counters SET count=? WHERE label=?',
@@ -212,6 +315,7 @@ class Counter:
         if outgoing == incoming:
             raise ValueError('outgoing and incoming must be distinct labels')
         with self._db(write=True) as db:
+            self._require_writable(db)
             limit = db.execute('SELECT series_limit FROM policy').fetchone()[0]
 
             out_row = db.execute('SELECT generation, count FROM counters WHERE label=?',
@@ -254,8 +358,13 @@ class Counter:
             overflow = db.execute('SELECT overflow FROM policy').fetchone()[0]
             # Sum in Python so the aggregate is exact and unbounded by the
             # per-count 64-bit ceiling (SQLite SUM could promote to float).
+            # Locally retired generations plus the arbitrary-precision retired
+            # totals handed in from other sources are both part of the
+            # cumulative ledger.
             retired = sum(row[0] for row in db.execute(
                 'SELECT end_count FROM retired').fetchall())
+            retired += int(db.execute(
+                'SELECT value FROM handoff_retired WHERE id=1').fetchone()[0])
             return Snapshot(series, overflow, retired)
 
     # ------------------------------------------------------------------ scrape
@@ -273,6 +382,7 @@ class Counter:
         overflow are returned unchanged (and ``after_cut`` is not invoked).
         """
         with self._db(write=True) as db:
+            self._require_writable(db)
             existing = db.execute(
                 "SELECT frame_id, overflow FROM scrape_frames WHERE status='open' "
                 'ORDER BY frame_id LIMIT 1').fetchone()
@@ -397,3 +507,210 @@ class Counter:
             db.execute('DELETE FROM frame_rows WHERE frame_id=?', (frame_id,))
             db.execute('DELETE FROM frame_cursors WHERE frame_id=?', (frame_id,))
             return True
+
+    # ---------------------------------------------------------------- handoff
+
+    def handoff_to(self, target, *, before_apply=None, after_apply=None):
+        """Hand this source's final cumulative values over to ``target``.
+
+        The lifecycle is crash-safe and replay-safe.  The source is first
+        sealed ('frozen') in its own committed transaction, which both
+        publishes the freeze and records the only target identity this handoff
+        may ever touch.  The target merge is one target-side transaction that
+        is idempotent on the persisted source identity, so concurrent calls
+        and retries after any process exit apply it at most once.  The source
+        is then marked permanently 'closed'.
+
+        Returns True when this call performed the target merge, False when the
+        merge was already present (this call only observed the result or
+        finished the source close-out).
+        """
+        if not isinstance(target, Counter):
+            raise ValueError('target must be an open Counter')
+        if before_apply is not None and not callable(before_apply):
+            raise ValueError('before_apply must be callable')
+        if after_apply is not None and not callable(after_apply):
+            raise ValueError('after_apply must be callable')
+        # Handoff is only part of the API for the documented quota band;
+        # larger legacy quotas keep the pre-handoff API.
+        if not 0 <= self.limit <= HANDOFF_LIMIT_MAX or \
+                not 0 <= target.limit <= HANDOFF_LIMIT_MAX:
+            raise ValueError('handoff supports limits in 0..%d' % HANDOFF_LIMIT_MAX)
+
+        # Same file means same database identity; pinning by resolved path is
+        # enough here and never aliases a different file.
+        if os.path.realpath(self.path) == os.path.realpath(target.path):
+            raise ValueError('a Counter cannot hand off to itself')
+
+        # The target identity is immutable and lives in the target file; read
+        # it on the target's own short connection before any source transaction
+        # so no cross-database query ever runs inside a held lock.
+        with closing(sqlite3.connect(target.path, timeout=2)) as tdb0:
+            target_identity = tdb0.execute(
+                'SELECT identity FROM db_identity WHERE id=1').fetchone()[0]
+        target._identity = target_identity
+        target_path = os.path.realpath(target.path)
+
+        # ----- phase 1: source gate and freeze (one source write transaction)
+        with self._db(write=True) as sdb:
+            source_identity = self._identity_value(sdb)
+
+            row = sdb.execute(
+                'SELECT state, target_identity FROM handoff_state WHERE id=1'
+            ).fetchone()
+            state, bound_identity = row
+
+            if state == 'closed':
+                # A completed handoff only accepts replays toward the same
+                # persisted target; nothing is changed in any database.
+                if bound_identity != target_identity:
+                    raise HandoffError('target_conflict')
+                return False
+
+            if state == 'frozen':
+                if bound_identity != target_identity:
+                    raise HandoffError('target_conflict')
+                freshly_frozen = False
+            else:  # 'active': every scrape must be fully settled first
+                open_frame = sdb.execute(
+                    "SELECT 1 FROM scrape_frames WHERE status='open' LIMIT 1"
+                ).fetchone()
+                pending_retired = sdb.execute(
+                    'SELECT 1 FROM retired WHERE released=0 LIMIT 1').fetchone()
+                if open_frame is not None or pending_retired is not None:
+                    # The source stays fully writable; the collector can finish
+                    # the frame and retry.
+                    raise HandoffError('source_scrape_pending')
+                # The freeze commit contains every count committed so far and
+                # is durable before any target-side work begins.  Concurrent
+                # source writers either committed before this lock (and are
+                # included) or now hit the frozen guard and are refused.
+                sdb.execute(
+                    "UPDATE handoff_state SET state='frozen', target_identity=?, "
+                    'target_path=?, pre_apply_done=1 WHERE id=1',
+                    (target_identity, target_path))
+                freshly_frozen = True
+
+        # before_apply runs only for the call that performed the persistent
+        # freeze, never again on a retry, and always outside any transaction so
+        # it holds no database lock.  An exception propagates unchanged; the
+        # freeze stays durable and a same-target retry simply continues.
+        if freshly_frozen and before_apply is not None:
+            before_apply()
+
+        # ----- phase 2: the single, idempotent target merge transaction
+        try:
+            with target._db(write=True) as tdb:
+                # Exactly-once marker: another concurrent or earlier attempt may
+                # have already applied this same source.
+                already = tdb.execute(
+                    'SELECT 1 FROM handoff_inflows WHERE source_identity=?',
+                    (source_identity,)).fetchone()
+                if already is not None:
+                    applied_here = False
+                else:
+                    inflow_count = tdb.execute(
+                        'SELECT COUNT(*) FROM handoff_inflows').fetchone()[0]
+                    if inflow_count >= TARGET_INFLOW_LIMIT:
+                        raise HandoffError('target_inflow_full')
+
+                    # Re-read the source state inside the target transaction
+                    # (a separate short read-only connection takes no source
+                    # write lock) so two retries can never disagree on whether
+                    # this freeze still applies.
+                    with closing(sqlite3.connect(self.path, timeout=2)) as check_db:
+                        source_state = check_db.execute(
+                            'SELECT state, target_identity FROM handoff_state '
+                            'WHERE id=1').fetchone()
+                    if source_state[0] != 'frozen' or \
+                            source_state[1] != target_identity:
+                        raise HandoffError('target_conflict')
+
+                    source_snapshot = self.snapshot()
+                    target_limit = tdb.execute(
+                        'SELECT series_limit FROM policy').fetchone()[0]
+
+                    target_counts = dict(
+                        tdb.execute('SELECT label, count FROM counters').fetchall())
+                    target_overflow = tdb.execute(
+                        'SELECT overflow FROM policy WHERE id=1').fetchone()[0]
+
+                    # 1. Same-name labels accumulate onto the existing target
+                    #    generation; every ceiling is checked before any write.
+                    merged_counts = dict(target_counts)
+                    for label, count in source_snapshot.series:
+                        if label in merged_counts:
+                            new_value = merged_counts[label] + count
+                            if new_value > MAX_COUNT:
+                                raise HandoffError('target_count_overflow')
+                            merged_counts[label] = new_value
+
+                    # 2. Remaining source labels compete by UTF-8 byte order for
+                    #    the free slots; admitted ones keep their count (zero
+                    #    included) under a fresh target generation.
+                    free_slots = target_limit - len(merged_counts)
+                    newcomers = sorted(
+                        ((label, count)
+                         for label, count in source_snapshot.series
+                         if label not in target_counts),
+                        key=lambda item: item[0].encode('utf-8'))
+                    admitted = newcomers[:max(0, free_slots)]
+                    rejected = newcomers[max(0, free_slots):]
+
+                    overflow_delta = source_snapshot.overflow + \
+                        sum(count for _, count in rejected)
+                    new_overflow = target_overflow + overflow_delta
+                    if new_overflow > MAX_COUNT:
+                        raise HandoffError('target_count_overflow')
+
+                    # All checks passed; apply one atomic change set.
+                    for label, count in source_snapshot.series:
+                        if label in target_counts:
+                            tdb.execute(
+                                'UPDATE counters SET count=? WHERE label=?',
+                                (merged_counts[label], label))
+                    for label, count in admitted:
+                        new_generation = target._next_sequence(tdb, 'gen_seq')
+                        tdb.execute(
+                            'INSERT INTO counters (label, count, generation) '
+                            'VALUES (?, ?, ?)', (label, count, new_generation))
+                    tdb.execute(
+                        'UPDATE policy SET overflow=? WHERE id=1',
+                        (new_overflow,))
+                    # Retired totals are an arbitrary-precision scalar; they
+                    # create no retired detail, frame rows, backlog or slots.
+                    prior_retired = int(tdb.execute(
+                        'SELECT value FROM handoff_retired WHERE id=1'
+                    ).fetchone()[0])
+                    tdb.execute(
+                        'UPDATE handoff_retired SET value=? WHERE id=1',
+                        (str(prior_retired + source_snapshot.retired),))
+                    tdb.execute(
+                        'INSERT INTO handoff_inflows '
+                        '(source_identity, source_path) VALUES (?, ?)',
+                        (source_identity, os.path.realpath(self.path)))
+                    applied_here = True
+        except HandoffError as exc:
+            if exc.reason in ('target_count_overflow', 'target_inflow_full'):
+                # The target transaction rolled back untouched; make the source
+                # writable again so the operator can fix the target and retry.
+                with self._db(write=True) as sdb:
+                    sdb.execute(
+                        "UPDATE handoff_state SET state='active', "
+                        'target_identity=NULL, target_path=NULL, '
+                        'pre_apply_done=0 WHERE id=1')
+            raise
+
+        # ----- phase 3: close-out and after_apply
+        if applied_here and after_apply is not None:
+            # The merge is already publicly visible; the source is still frozen
+            # so it cannot be written.  The callback runs outside any lock and
+            # never touches these databases.  A failure propagates and a replay
+            # performs only the close-out below.
+            after_apply()
+
+        with self._db(write=True) as sdb:
+            sdb.execute(
+                "UPDATE handoff_state SET state='closed' WHERE id=1")
+
+        return applied_here
