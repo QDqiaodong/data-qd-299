@@ -22,6 +22,11 @@ quota share one signed-64-bit `overflow` counter.  This version adds:
   retiring source, merges its final ledger into the target exactly once across
   retries and process exits, then keeps the source readable but permanently
   unwritable.
+- **Overflow diagnostics**: `open_overflow_window`/`close_overflow_window`
+  keep a capacity-bounded weighted summary of overflow label weights with
+  honest integer intervals; `merge_overflow_reports` combines up to eight
+  libraries; `install_overflow_capture` and `observe_with_sample` retain a
+  small, budgeted number of certified diagnostic payloads.
 
 The original `Counter(path, limit)`, `observe`, `snapshot`, `Snapshot(series,
 overflow)` construction/comparison and the `demo.py` output are unchanged.
@@ -35,6 +40,7 @@ label.  Upgrade only after all old-version processes have stopped.
 python3 -B -m unittest -v test_cardinality   # legacy behavior regression
 python3 -B -m unittest -v test_scrape_contract
 python3 -B -m unittest -v test_handoff_contract
+python3 -B -m unittest -v test_overflow_diagnostics
 python3 -B demo.py
 python3 -B scrape_walkthrough.py            # concise live numbers
 python3 -B scrape_walkthrough.py --scale    # also 16,384-label heap/disk probe (~40s)
@@ -232,6 +238,78 @@ Handoff is available for limits `0..16384` on both libraries; larger legacy
 quotas keep the pre-handoff API.  Passing the instance itself as the target or
 an unsupported quota raises `ValueError`.  Upgrade only after all old-version
 processes have stopped.
+
+## Short-term overflow diagnostics and targeted capture
+
+When the shared `overflow` keeps growing, a short investigation can attribute
+that growth without retaining every overflow observation.  The caller opens
+and closes each window explicitly (no machine-clock window), and the library
+persists a bounded weighted Misra-Gries summary: at most `capacity` label rows
+per window, exact total weight, and honest integer intervals for every label.
+
+### 1. Open the same window on every library and merge the reports
+
+```python
+from cardinality import Counter, merge_overflow_reports
+
+libs = [Counter("metrics-a.db", limit=4), Counter("metrics-b.db", limit=4)]
+window_id, capacity = 1, 4
+for lib in libs:
+    lib.open_overflow_window(window_id, capacity=capacity)
+
+# ... normal collection continues; only successful overflow observations
+#     (including observe_with_sample calls) feed the open window ...
+
+reports = [lib.close_overflow_window(window_id) for lib in libs]
+roster = [report["source_ids"][0] for report in reports]
+merged = merge_overflow_reports(reports, expected_sources=roster)
+# merged: window_id, capacity, source_ids (sorted), exact weight, bounds as
+# {label: (lower, upper)}, and omitted_upper.  A label absent from bounds is
+# covered uniformly by the interval (0, omitted_upper); every interval width
+# is at most weight // capacity and the totals may exceed signed int64.
+```
+
+`merge_overflow_reports` accepts 1..8 single-library reports whose window id
+and capacity all match, and requires exactly one report per distinct id on the
+operator roster; missing, duplicate, unexpected or mixed inputs raise
+`ValueError`.  Reports are diagnostic inputs only — the libraries keep
+counting independently.  The most recently closed window stays re-readable
+after a reopen until the next window opens; window ids must be strictly
+increasing and only one window may be open per library at a time.
+
+### 2. Install a capture and observe the sample refusals
+
+```python
+threshold, total_limit, per_label_limit = 150 * 2 * 10**16, 2, 1
+for lib in libs:
+    lib.install_overflow_capture(
+        merged, threshold, total_limit, per_label_limit)
+
+result, status = libs[0].observe_with_sample(
+    window_id, "burst", 2 * 10**16, b"diagnostic payload")
+# result is the normal observe return value (None for an overflow write).
+# status, in order:
+#   stale_window   - no capture installed for this window id
+#   not_overflow   - the observation entered an active series
+#   not_certified  - the label is unlisted or its report lower bound < threshold
+#   capture_budget - the total sample budget is spent
+#   label_budget   - this label's per-label budget is spent
+#   captured       - one (label, payload) sample was retained
+samples = libs[0].read_overflow_samples(window_id)   # submission order
+```
+
+Only `captured` retains a sample, at most one per call regardless of the
+increment size; budget refusals suppress the sample only, while the legitimate
+observation still counts.  The count and the sample commit together, so a
+count that hits the 64-bit ceiling rolls back without consuming budget.  A new
+successful installation replaces the previous configuration and all of its
+samples; opening another statistics window does not.  Samples and budgets are
+persisted, so multiple processes sharing one database can never exceed them.
+The diagnostic API is available for limits `0..16384`; payloads are 1..512
+bytes.  A window already accumulated stays closeable and readable after the
+library is sealed or decommissioned by a handoff, but a sealed/closed library
+rejects new windows, captures and observations with the existing
+`HandoffError` reasons.
 
 ## Concurrency and the cut callback
 

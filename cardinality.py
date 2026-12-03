@@ -42,6 +42,17 @@ MAX_LABEL_BYTES = 128
 HANDOFF_LIMIT_MAX = 16384
 # At most this many distinct source databases may merge into one target.
 TARGET_INFLOW_LIMIT = 64
+# Bounded overflow diagnostics: window capacities and capture budgets.
+MIN_WINDOW_CAPACITY = 4
+MAX_WINDOW_CAPACITY = 64
+MAX_CAPTURE_LIMIT = 64
+MAX_SAMPLE_BYTES = 512
+MAX_MERGED_REPORTS = 8
+
+
+def _strict_int(value):
+    """True only for genuine ints (booleans rejected)."""
+    return type(value) is int and not isinstance(value, bool)
 
 
 class ScrapeError(Exception):
@@ -233,6 +244,48 @@ class Counter:
             db.execute('INSERT OR IGNORE INTO handoff_retired (id, value) '
                        "VALUES (1, '0')")
 
+            # Short-term overflow diagnostic windows.  At most one window row
+            # exists at a time: opening a new window deletes the previous
+            # (closed) window and its labels, so the last closed window stays
+            # re-readable until the next one opens.  Weight/error are stored as
+            # TEXT so arbitrary-precision integer totals never hit the 64-bit
+            # SQLite integer ceiling.  At most ``capacity`` label rows exist per
+            # window (bounded Misra-Gries summary, never per-observation rows).
+            db.execute('CREATE TABLE IF NOT EXISTS diag_windows ('
+                       'window_id INTEGER PRIMARY KEY, '
+                       "status TEXT NOT NULL CHECK(status IN ('open','closed')), "
+                       'capacity INTEGER NOT NULL, '
+                       'weight TEXT NOT NULL, '
+                       'error TEXT NOT NULL)')
+            db.execute('CREATE TABLE IF NOT EXISTS diag_window_labels ('
+                       'window_id INTEGER NOT NULL, '
+                       'label TEXT NOT NULL, '
+                       'count TEXT NOT NULL, '
+                       'PRIMARY KEY (window_id, label)) WITHOUT ROWID')
+
+            # The single, most recently installed capture configuration.  A
+            # new successful installation replaces this row and every sample in
+            # diag_capture_samples in one transaction.
+            db.execute('CREATE TABLE IF NOT EXISTS diag_capture ('
+                       'id INTEGER PRIMARY KEY CHECK(id=1), '
+                       'window_id INTEGER NOT NULL, '
+                       'capacity INTEGER NOT NULL, '
+                       'threshold TEXT NOT NULL, '
+                       'total_limit INTEGER NOT NULL, '
+                       'per_label_limit INTEGER NOT NULL, '
+                       'used_total INTEGER NOT NULL)')
+            db.execute('CREATE TABLE IF NOT EXISTS diag_capture_bounds ('
+                       'label TEXT PRIMARY KEY, '
+                       'lower TEXT NOT NULL) WITHOUT ROWID')
+            db.execute('CREATE TABLE IF NOT EXISTS diag_capture_used ('
+                       'label TEXT PRIMARY KEY, '
+                       'used INTEGER NOT NULL) WITHOUT ROWID')
+            db.execute('CREATE TABLE IF NOT EXISTS diag_capture_samples ('
+                       'seq INTEGER PRIMARY KEY AUTOINCREMENT, '
+                       'window_id INTEGER NOT NULL, '
+                       'label TEXT NOT NULL, '
+                       'payload BLOB NOT NULL)')
+
     @contextmanager
     def _db(self, *, write=False):
         # timeout gives concurrent processes a short busy-retry window; every
@@ -274,6 +327,92 @@ class Counter:
             raise HandoffError('source_closed')
         return state
 
+    def _record_overflow_window(self, db, label, increment):
+        """Fold one overflow observation into the open window's bounded summary.
+
+        Weighted Misra-Gries with exactly ``capacity`` tracked labels.  The
+        persisted error term is the total weight ever removed in compactions;
+        it is also the closed-interval upper bound for every label that is not
+        tracked.  Only observations that actually wrote the shared overflow
+        reach this method, so handoff inflows, retirements and rejected writes
+        never contribute weight.
+        """
+        window = db.execute(
+            "SELECT window_id, capacity, weight, error FROM diag_windows "
+            "WHERE status='open'").fetchone()
+        if window is None:
+            return
+        window_id, capacity, weight_text, error_text = window
+        weight = int(weight_text) + increment
+        db.execute('UPDATE diag_windows SET weight=? WHERE window_id=?',
+                   (str(weight), window_id))
+
+        row = db.execute(
+            'SELECT count FROM diag_window_labels WHERE window_id=? AND label=?',
+            (window_id, label)).fetchone()
+        if row is not None:
+            db.execute(
+                'UPDATE diag_window_labels SET count=? WHERE window_id=? AND label=?',
+                (str(int(row[0]) + increment), window_id, label))
+            return
+
+        tracked = db.execute(
+            'SELECT COUNT(*) FROM diag_window_labels WHERE window_id=?',
+            (window_id,)).fetchone()[0]
+        if tracked < capacity:
+            db.execute(
+                'INSERT INTO diag_window_labels (window_id, label, count) '
+                'VALUES (?, ?, ?)', (window_id, label, str(increment)))
+            return
+
+        # Summary full.  The newcomer joins as the (capacity+1)-th participant
+        # and every participant loses delta = min(smallest tracked count,
+        # increment): exactly (capacity+1)*delta weight leaves the summary, so
+        # the cumulative error E keeps the weighted Misra-Gries invariant
+        # (capacity+1)*E <= W.  Participants at delta disappear, the rest keep
+        # count-delta and the newcomer survives (at increment-delta) only when
+        # it was not itself the minimum.  Row count never exceeds capacity.
+        minimum = db.execute(
+            'SELECT MIN(CAST(count AS INTEGER)) FROM diag_window_labels '
+            'WHERE window_id=?', (window_id,)).fetchone()[0]
+        delta = min(minimum, increment)
+        error = int(error_text) + delta
+        db.execute(
+            'DELETE FROM diag_window_labels WHERE window_id=? '
+            'AND CAST(count AS INTEGER) <= ?', (window_id, delta))
+        db.execute(
+            'UPDATE diag_window_labels SET count=CAST(count AS INTEGER) - ? '
+            'WHERE window_id=?', (delta, window_id))
+        if increment > delta:
+            db.execute(
+                'INSERT INTO diag_window_labels (window_id, label, count) '
+                'VALUES (?, ?, ?)', (window_id, label, str(increment - delta)))
+        db.execute('UPDATE diag_windows SET error=? WHERE window_id=?',
+                   (str(error), window_id))
+
+    def _observe_in_tx(self, db, label, increment):
+        """Counting core running inside an already-open write transaction.
+
+        Returns the admitted label on the active-series path and None when the
+        observation wrote the shared overflow.  The overflow path is the only
+        place that feeds an open diagnostic window.
+        """
+        row = db.execute('SELECT count FROM counters WHERE label=?', (label,)).fetchone()
+        if row is not None:
+            db.execute('UPDATE counters SET count=? WHERE label=?',
+                       (self._add(row[0], increment), label))
+            return label
+        if db.execute('SELECT COUNT(*) FROM counters').fetchone()[0] < self.limit:
+            generation = self._next_sequence(db, 'gen_seq')
+            db.execute('INSERT INTO counters (label, count, generation) VALUES (?, ?, ?)',
+                       (label, increment, generation))
+            return label
+        overflow = db.execute('SELECT overflow FROM policy').fetchone()[0]
+        db.execute('UPDATE policy SET overflow=? WHERE id=1',
+                   (self._add(overflow, increment),))
+        self._record_overflow_window(db, label, increment)
+        return None
+
     def observe(self, label, increment=1):
         """Attribute an increment to an active series, else to shared overflow.
 
@@ -282,24 +421,11 @@ class Counter:
         first time (including after a rotation) receives a fresh generation.
         """
         _check_label(label)
-        if type(increment) is not int or isinstance(increment, bool) or not 1 <= increment <= MAX_COUNT:
+        if not _strict_int(increment) or not 1 <= increment <= MAX_COUNT:
             raise ValueError('invalid increment')
         with self._db(write=True) as db:
             self._require_writable(db)
-            row = db.execute('SELECT count FROM counters WHERE label=?', (label,)).fetchone()
-            if row is not None:
-                db.execute('UPDATE counters SET count=? WHERE label=?',
-                           (self._add(row[0], increment), label))
-                return label
-            if db.execute('SELECT COUNT(*) FROM counters').fetchone()[0] < self.limit:
-                generation = self._next_sequence(db, 'gen_seq')
-                db.execute('INSERT INTO counters (label, count, generation) VALUES (?, ?, ?)',
-                           (label, increment, generation))
-                return label
-            overflow = db.execute('SELECT overflow FROM policy').fetchone()[0]
-            db.execute('UPDATE policy SET overflow=? WHERE id=1',
-                       (self._add(overflow, increment),))
-            return None
+            return self._observe_in_tx(db, label, increment)
 
     def rotate(self, outgoing, incoming):
         """Replace active ``outgoing`` with unadmitted ``incoming`` atomically.
@@ -714,3 +840,368 @@ class Counter:
                 "UPDATE handoff_state SET state='closed' WHERE id=1")
 
         return applied_here
+
+    # -------------------------------------------------- overflow diagnostics
+
+    def _require_diagnostics_quota(self):
+        # The diagnostic API is only part of the supported quota band; larger
+        # legacy limits keep the pre-diagnostics API behavior.
+        if not 0 <= self.limit <= HANDOFF_LIMIT_MAX:
+            raise ValueError(
+                'overflow diagnostics support limits in 0..%d' % HANDOFF_LIMIT_MAX)
+
+    def _build_window_report(self, db, window_id):
+        window = db.execute(
+            'SELECT capacity, weight, error FROM diag_windows WHERE window_id=?',
+            (window_id,)).fetchone()
+        if window is None:
+            raise ValueError('unknown overflow window id')
+        capacity, weight_text, error_text = window
+        weight, error = int(weight_text), int(error_text)
+        # Weighted Misra-Gries theorem: the total compaction error E is at most
+        # W/(capacity+1), so it already obeys the W//capacity interval width
+        # rule and is the exact upper bound for every unlisted label.
+        labels = db.execute(
+            'SELECT label, count FROM diag_window_labels WHERE window_id=? '
+            'ORDER BY label', (window_id,)).fetchall()
+        bounds = {}
+        for label, count_text in labels:
+            lower = int(count_text)
+            upper = min(weight, lower + error)
+            bounds[label] = (lower, upper)
+        return {
+            'window_id': window_id,
+            'capacity': capacity,
+            'source_ids': (self._identity_value(db),),
+            'weight': weight,
+            'bounds': bounds,
+            'omitted_upper': error,
+        }
+
+    def open_overflow_window(self, window_id, capacity=32):
+        """Open one caller-bounded diagnostic window on overflow labels.
+
+        The window is delimited explicitly by open/close calls rather than by
+        the machine clock.  Window ids are strictly increasing; the most
+        recently closed window remains readable (its id may be replayed after
+        a reopen) until the next window opens.
+        """
+        self._require_diagnostics_quota()
+        _check_positive_int64(window_id, 'window_id')
+        if not _strict_int(capacity) or not MIN_WINDOW_CAPACITY <= capacity <= MAX_WINDOW_CAPACITY:
+            raise ValueError('capacity must be an integer in 4..64')
+        with self._db(write=True) as db:
+            self._require_writable(db)
+            if db.execute(
+                    "SELECT 1 FROM diag_windows WHERE status='open' LIMIT 1"
+                    ).fetchone() is not None:
+                raise ValueError('an overflow window is already open')
+            prior = db.execute(
+                'SELECT window_id FROM diag_windows ORDER BY window_id DESC LIMIT 1'
+                ).fetchone()
+            if prior is not None and window_id <= prior[0]:
+                raise ValueError('window_id must be strictly increasing')
+            # Opening replaces the previous closed window wholesale; only one
+            # window's bounded summary is ever persisted.
+            db.execute('DELETE FROM diag_window_labels')
+            db.execute('DELETE FROM diag_windows')
+            db.execute(
+                'INSERT INTO diag_windows (window_id, status, capacity, weight, error) '
+                "VALUES (?, 'open', ?, '0', '0')", (window_id, capacity))
+
+    def close_overflow_window(self, window_id):
+        """Close the open window and return its bounded single-library report.
+
+        A window already sealed or handoff-closed stays closeable and readable:
+        only the write entries are refused after a handoff, so diagnostics
+        accumulated before the seal survive decommissioning.
+        """
+        _check_positive_int64(window_id, 'window_id')
+        with self._db(write=True) as db:
+            window = db.execute(
+                'SELECT status FROM diag_windows WHERE window_id=?',
+                (window_id,)).fetchone()
+            if window is None:
+                raise ValueError('unknown overflow window id')
+            if window[0] == 'closed':
+                # Re-reading the most recently closed window returns the same
+                # immutable report; any other id was already deleted.
+                return self._build_window_report(db, window_id)
+            db.execute(
+                "UPDATE diag_windows SET status='closed' WHERE window_id=?",
+                (window_id,))
+            return self._build_window_report(db, window_id)
+
+    def install_overflow_capture(self, report, threshold, total_limit, per_label_limit):
+        """Install the bounded sampling configuration derived from a report.
+
+        The report must cover this exact library, its most recently closed
+        window and that window's capacity.  Budgets are not reset by a failed
+        call; a successful installation replaces the previous configuration and
+        drops every previously retained sample.
+        """
+        self._require_diagnostics_quota()
+        if not isinstance(report, dict):
+            raise ValueError('report must be a merged or single-library report')
+        for key in ('window_id', 'capacity', 'source_ids', 'weight',
+                    'bounds', 'omitted_upper'):
+            if key not in report:
+                raise ValueError('report is missing %r' % key)
+        window_id = report['window_id']
+        capacity = report['capacity']
+        bounds = report['bounds']
+        if not _strict_int(window_id) or window_id <= 0 or window_id > MAX_COUNT:
+            raise ValueError('report window_id is not a positive int64')
+        if not _strict_int(capacity) or not MIN_WINDOW_CAPACITY <= capacity <= MAX_WINDOW_CAPACITY:
+            raise ValueError('report capacity is out of range')
+        if not isinstance(report['source_ids'], tuple) or not report['source_ids'] \
+                or not all(isinstance(source, str) for source in report['source_ids']):
+            raise ValueError('report source_ids is invalid')
+        if not isinstance(bounds, dict) or len(bounds) > capacity:
+            raise ValueError('report bounds must hold at most capacity labels')
+        for label, interval in bounds.items():
+            if not isinstance(label, str) or not isinstance(interval, tuple) \
+                    or len(interval) != 2:
+                raise ValueError('report bounds are malformed')
+            lower, upper = interval
+            if not _strict_int(lower) or not _strict_int(upper) \
+                    or not 0 <= lower <= upper:
+                raise ValueError('report bound intervals are malformed')
+        if not _strict_int(report['weight']) or report['weight'] < 0:
+            raise ValueError('report weight must be a nonnegative integer')
+        if not _strict_int(report['omitted_upper']) or report['omitted_upper'] < 0:
+            raise ValueError('report omitted_upper must be a nonnegative integer')
+        if not _strict_int(threshold) or threshold <= 0:
+            raise ValueError('threshold must be a positive integer')
+        if not _strict_int(total_limit) or not _strict_int(per_label_limit):
+            raise ValueError('limits must be integers')
+        if not 1 <= per_label_limit <= total_limit <= MAX_CAPTURE_LIMIT:
+            raise ValueError(
+                'require 1 <= per_label_limit <= total_limit <= %d' % MAX_CAPTURE_LIMIT)
+
+        with self._db(write=True) as db:
+            self._require_writable(db)
+            identity = self._identity_value(db)
+            if identity not in report['source_ids']:
+                raise ValueError('report does not cover this library')
+            window = db.execute(
+                'SELECT window_id, status, capacity FROM diag_windows '
+                'ORDER BY window_id DESC LIMIT 1').fetchone()
+            if window is None or window[1] != 'closed':
+                raise ValueError('no closed window matches the report')
+            latest_window_id, _, latest_capacity = window
+            if window_id != latest_window_id or capacity != latest_capacity:
+                raise ValueError('report does not match the latest closed window')
+            installed = db.execute(
+                'SELECT window_id FROM diag_capture WHERE id=1').fetchone()
+            if installed is not None and window_id <= installed[0]:
+                # Each window installs at most once; older ids are refused too.
+                raise ValueError('this window already has or predates a capture')
+
+            # One transaction replaces configuration, certified lower bounds
+            # and any samples from the previous installation.
+            db.execute('DELETE FROM diag_capture_samples')
+            db.execute('DELETE FROM diag_capture_used')
+            db.execute('DELETE FROM diag_capture_bounds')
+            db.execute('DELETE FROM diag_capture')
+            db.execute(
+                'INSERT INTO diag_capture (id, window_id, capacity, threshold, '
+                'total_limit, per_label_limit, used_total) '
+                'VALUES (1, ?, ?, ?, ?, ?, 0)',
+                (window_id, capacity, str(threshold), total_limit, per_label_limit))
+            db.executemany(
+                'INSERT INTO diag_capture_bounds (label, lower) VALUES (?, ?)',
+                [(label, str(interval[0])) for label, interval in bounds.items()])
+
+    def observe_with_sample(self, window_id, label, increment, payload):
+        """Count one observation and conditionally retain a diagnostic sample.
+
+        Returns ``(observe_result, status)``.  The count always follows the
+        normal observe rules and budget refusals only suppress the sample; a
+        failed count rolls back the whole transaction, so no budget is consumed
+        and no sample is left behind.
+        """
+        _check_positive_int64(window_id, 'window_id')
+        _check_label(label)
+        if not _strict_int(increment) or not 1 <= increment <= MAX_COUNT:
+            raise ValueError('invalid increment')
+        if type(payload) is not bytes or not 1 <= len(payload) <= MAX_SAMPLE_BYTES:
+            raise ValueError('payload must be 1..%d bytes' % MAX_SAMPLE_BYTES)
+
+        with self._db(write=True) as db:
+            self._require_writable(db)
+            config = db.execute(
+                'SELECT window_id, threshold, total_limit, per_label_limit, '
+                'used_total FROM diag_capture WHERE id=1').fetchone()
+            # 1. No matching (current) capture window: count, never sample.
+            if config is None or config[0] != window_id:
+                result = self._observe_in_tx(db, label, increment)
+                return result, 'stale_window'
+
+            _, threshold_text, total_limit, per_label_limit, used_total = config
+            # The counting core decides admittance; only its overflow result
+            # (None) can ever carry an overflow diagnostic sample.
+            result = self._observe_in_tx(db, label, increment)
+            if result is not None:
+                # 2. This observation entered the active series.
+                return result, 'not_overflow'
+
+            # 3. Certification needs a listed label whose lower bound reaches
+            #    the configured threshold.
+            bound = db.execute(
+                'SELECT lower FROM diag_capture_bounds WHERE label=?',
+                (label,)).fetchone()
+            if bound is None or int(bound[0]) < int(threshold_text):
+                return result, 'not_certified'
+            # 4. Total budget first, then the per-label budget (fixed order).
+            if used_total >= total_limit:
+                return result, 'capture_budget'
+            label_used = db.execute(
+                'SELECT used FROM diag_capture_used WHERE label=?',
+                (label,)).fetchone()
+            label_used = 0 if label_used is None else label_used[0]
+            if label_used >= per_label_limit:
+                return result, 'label_budget'
+            # 5. Certified and within both budgets: retain exactly one sample.
+            db.execute(
+                'INSERT INTO diag_capture_samples (window_id, label, payload) '
+                'VALUES (?, ?, ?)', (window_id, label, payload))
+            db.execute(
+                'INSERT INTO diag_capture_used (label, used) VALUES (?, 1) '
+                'ON CONFLICT(label) DO UPDATE SET used = used + 1',
+                (label,))
+            db.execute(
+                'UPDATE diag_capture SET used_total = used_total + 1 WHERE id=1')
+            return result, 'captured'
+
+    def read_overflow_samples(self, window_id):
+        """Return the current configuration's samples in submission order."""
+        _check_positive_int64(window_id, 'window_id')
+        with self._db() as db:
+            config = db.execute(
+                'SELECT window_id FROM diag_capture WHERE id=1').fetchone()
+            if config is None or config[0] != window_id:
+                raise ValueError('no active capture for this window id')
+            rows = db.execute(
+                'SELECT label, payload FROM diag_capture_samples '
+                'WHERE window_id=? ORDER BY seq', (window_id,)).fetchall()
+            return tuple((label, payload) for label, payload in rows)
+
+
+def _validated_report(report):
+    if not isinstance(report, dict):
+        raise ValueError('each report must be a report dictionary')
+    for key in ('window_id', 'capacity', 'source_ids', 'weight',
+                'bounds', 'omitted_upper'):
+        if key not in report:
+            raise ValueError('report is missing %r' % key)
+    window_id = report['window_id']
+    capacity = report['capacity']
+    if not _strict_int(window_id) or window_id <= 0 or window_id > MAX_COUNT:
+        raise ValueError('report window_id is not a positive int64')
+    if not _strict_int(capacity) or not MIN_WINDOW_CAPACITY <= capacity <= MAX_WINDOW_CAPACITY:
+        raise ValueError('report capacity is out of range')
+    source_ids = report['source_ids']
+    if not isinstance(source_ids, tuple) or not source_ids \
+            or not all(isinstance(source, str) for source in source_ids):
+        raise ValueError('report source_ids must be a nonempty tuple of strings')
+    if not _strict_int(report['weight']) or report['weight'] < 0:
+        raise ValueError('report weight must be a nonnegative integer')
+    if not _strict_int(report['omitted_upper']) or report['omitted_upper'] < 0:
+        raise ValueError('report omitted_upper must be a nonnegative integer')
+    bounds = report['bounds']
+    if not isinstance(bounds, dict) or len(bounds) > capacity:
+        raise ValueError('report bounds must hold at most capacity labels')
+    for label, interval in bounds.items():
+        if not isinstance(label, str) or not isinstance(interval, tuple) or len(interval) != 2:
+            raise ValueError('report bounds are malformed')
+        lower, upper = interval
+        if not _strict_int(lower) or not _strict_int(upper) \
+                or not 0 <= lower <= upper <= report['weight']:
+            raise ValueError('report bound intervals are malformed')
+    return report
+
+
+def merge_overflow_reports(reports, *, expected_sources):
+    """Merge 1..8 single-library reports into one bounded aggregate report.
+
+    Every source on the operator roster must contribute exactly one report;
+    all reports must share the window id and capacity.  Bounds are combined by
+    exact integer addition and the merged bounded summary is re-compacted in
+    the same Misra-Gries sense, so every listed interval stays within
+    ``weight // capacity`` width and every unlisted label is honestly covered
+    by ``omitted_upper`` even though its total may exceed int64.
+    """
+    if not isinstance(reports, (list, tuple)) or not reports:
+        raise ValueError('reports must be a nonempty sequence')
+    if len(reports) > MAX_MERGED_REPORTS:
+        raise ValueError('at most %d reports can be merged' % MAX_MERGED_REPORTS)
+    if not isinstance(expected_sources, (list, tuple, set, frozenset)) \
+            or not expected_sources:
+        raise ValueError('expected_sources must be a nonempty sequence of ids')
+    roster = list(expected_sources)
+    if not all(isinstance(source, str) for source in roster) \
+            or len(set(roster)) != len(roster):
+        raise ValueError('expected_sources must be distinct library ids')
+    if len(roster) > MAX_MERGED_REPORTS:
+        raise ValueError('at most %d sources are supported' % MAX_MERGED_REPORTS)
+
+    checked = [_validated_report(report) for report in reports]
+    window_id = checked[0]['window_id']
+    capacity = checked[0]['capacity']
+    for report in checked[1:]:
+        if report['window_id'] != window_id:
+            raise ValueError('reports mix different window ids')
+        if report['capacity'] != capacity:
+            raise ValueError('reports mix different capacities')
+
+    seen_sources = []
+    for report in checked:
+        if len(report['source_ids']) != 1:
+            raise ValueError('only single-library reports can be merged')
+        seen_sources.append(report['source_ids'][0])
+    if len(seen_sources) != len(set(seen_sources)):
+        raise ValueError('duplicate source reports')
+    roster_set = set(roster)
+    if set(seen_sources) != roster_set or len(seen_sources) != len(roster_set):
+        raise ValueError('reports must match the expected source roster exactly')
+
+    weight = sum(report['weight'] for report in checked)
+    # Merge the component summaries: d_x is the sum of per-source lower
+    # bounds (0 when unlisted there); E0 is the sum of their compaction
+    # errors.  This union may hold more than capacity labels, so it is
+    # re-compacted with the same weighted Misra-Gries step until at most
+    # capacity labels remain.  Each prune removes exactly (capacity+1)*delta
+    # weight, so the accumulated error keeps (capacity+1)*E <= weight and the
+    # final summary is a valid bounded summary of the aggregate stream.
+    lower_sums = {}
+    for report in checked:
+        for label, (lower, upper) in report['bounds'].items():
+            lower_sums[label] = lower_sums.get(label, 0) + lower
+    error = sum(report['omitted_upper'] for report in checked)
+
+    summary = dict(lower_sums)
+    while len(summary) > capacity:
+        delta = min(summary.values())
+        error += delta
+        pruned = {}
+        for label, lower in summary.items():
+            remaining = lower - delta
+            if remaining > 0:
+                pruned[label] = remaining
+        summary = pruned
+
+    omitted_upper = error
+    bounds = {
+        label: (lower, min(weight, lower + error))
+        for label, lower in sorted(summary.items())
+    }
+
+    return {
+        'window_id': window_id,
+        'capacity': capacity,
+        'source_ids': tuple(sorted(roster_set)),
+        'weight': weight,
+        'bounds': bounds,
+        'omitted_upper': omitted_upper,
+    }
