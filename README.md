@@ -22,6 +22,14 @@ quota share one signed-64-bit `overflow` counter.  This version adds:
   retiring source, merges its final ledger into the target exactly once across
   retries and process exits, then keeps the source readable but permanently
   unwritable.
+- **Two-ledger persistent spool**: `MetricSpool(path, destinations,
+  producers, window)` caches whole observation packets in its own SQLite file
+  and forwards each packet independently to two opened `Counter` ledgers with
+  per-producer credit windows, per-target contiguous progress, persisted
+  per-packet receipts (actual generation or `overflow`), crash-safe
+  exactly-once delivery and receipt-confirmed release.  One target stopping
+  (gap, count overflow, handoff frozen/closed) never blocks the other target
+  or other producers.
 - **Overflow diagnostics**: `open_overflow_window`/`close_overflow_window`
   keep a capacity-bounded weighted summary of overflow label weights with
   honest integer intervals; `merge_overflow_reports` combines up to eight
@@ -41,9 +49,11 @@ python3 -B -m unittest -v test_cardinality   # legacy behavior regression
 python3 -B -m unittest -v test_scrape_contract
 python3 -B -m unittest -v test_handoff_contract
 python3 -B -m unittest -v test_overflow_diagnostics
+python3 -B -m unittest -v test_metric_spool  # two-ledger persistent spool
 python3 -B demo.py
 python3 -B scrape_walkthrough.py            # concise live numbers
 python3 -B scrape_walkthrough.py --scale    # also 16,384-label heap/disk probe (~40s)
+python3 -B spool_walkthrough.py            # gap / capacity reject / receipt recovery (Chinese lines)
 ```
 
 ## Minimal scrape collector
@@ -239,6 +249,170 @@ quotas keep the pre-handoff API.  Passing the instance itself as the target or
 an unsupported quota raises `ValueError`.  Upgrade only after all old-version
 processes have stopped.
 
+## Fan-out to two ledgers: `MetricSpool`
+
+A collection process must deliver every packet to **both** a node ledger and a
+global ledger.  `MetricSpool` keeps one durable packet buffer in its own
+SQLite file and drives two already-open `Counter` objects independently: a
+failure on one target (missing sequence, a count ceiling, or a handoff
+seal/close) never stops the other target, other producers, or enqueueing.
+
+```python
+from cardinality import Counter, MetricSpool, SpoolError
+
+edge = Counter("edge.db", limit=2)     # node ledger
+global_ = Counter("global.db", limit=2)  # global ledger
+
+spool = MetricSpool(
+    "spool.db",
+    destinations={"edge": edge, "global": global_},  # exactly two named Counters
+    producers=("node-a",),                           # 1..8 distinct names
+    window=2,                                        # 1..32 credit window
+)
+```
+
+Names (destination and producer) are nonempty UTF-8 strings of at most 32
+bytes; `window` and `drain(..., limit=...)` are strict ints (booleans are
+rejected); both target limits must be `0..16384`.  The spool database and the
+two target files are three distinct ordinary files using SQLite's default
+DELETE journal mode; the files are never migrated, copied or opened through
+aliases.  Reopening with the same path reconciles the persisted window,
+producer set and destination names (dict/tuple order may differ); each
+destination name is bound to the target database's immutable `db_identity`.
+Rebinding a name to a different library raises
+`SpoolError(reason="target_conflict")`; a window/producer/name-set mismatch or
+bad parameter raises `ValueError`.
+
+### Buffering with per-producer windows
+
+Each producer numbers packets from 1; `(producer, seq)` identifies one
+packet.  After the producer has released through `r`, seqs `r+1 .. r+window`
+may be cached in any arrival order — a later packet arriving first does not
+take the slot of an earlier missing seq.
+
+```python
+spool.put("node-a", 2, (("ok", 7),))                 # -> "queued" (seq 1 missing)
+spool.put("node-a", 2, (("ok", 7),))                 # -> "duplicate"
+spool.put("node-a", 2, (("ok", 8),))                 # SpoolError("packet_conflict")
+spool.put("node-a", 3, (("ok", 1),))                 # SpoolError("outside_window")
+spool.put("node-a", 1, (("ok", 3), ("spill", 4), ("stuck", 2)))  # -> "queued"
+```
+
+`put` returns `'queued'` for a new packet, `'duplicate'` for an identical
+packet still buffered, and `'released'` for any legal seq at or below the
+released position (old packets are not kept or compared).  A failed
+validation/window/conflict call changes no state; a successfully cached
+packet survives reopening.
+
+### Independent, atomic, exactly-once delivery
+
+```python
+through, blocked = spool.drain("edge", "node-a")
+# (0, "gap")  -- seq 1 is the next expected and was not cached yet
+through, blocked = spool.drain("global", "node-a")
+# global applies seq 1 and seq 2 independently -> (2, "gap") once the
+# next seq is missing and the per-call limit (default 32) is not reached.
+```
+
+`drain(destination, producer, limit=32, *, after_apply=None)` only ever tries
+the next contiguous seq for that target/producer; it never skips a gap.  It
+returns `(through, blocked)` where `through` is the target's persisted
+contiguous committed position (initial 0) and `blocked` is:
+
+- `'gap'` — the next packet is not cached (also when all legal seqs are spent
+  before the call limit);
+- `'count_overflow'` — a count or generation would cross the signed-64
+  ceiling.  **The whole packet rolls back on that target**: none of its
+  observations, active counts, `overflow`, diagnostic-window weights, the
+  delivery position or the exactly-once marker survive.  The other target is
+  unaffected and the operator can repair the target with the existing
+  `rotate`/… entry points and retry the same packet;
+- `'source_frozen'` / `'source_closed'` — the target is inside or finished a
+  `handoff_to` lifecycle; previous commits and receipts stay readable;
+- `None` — the call submitted up to `limit` new packets and stopped at the
+  cap.
+
+Each packet is applied to a target inside that target's own transaction that
+also inserts a persistent delivery marker keyed by the spool identity.  Two
+processes draining the same target/producer (or a drain retried after any
+process exit) therefore book every packet at most once; a marker carrying the
+captured receipt also covers the tiny crash window between the target commit
+and the spool record.  `after_apply(destination, producer, seq)` runs only in
+the call whose target transaction actually made the packet book, after the
+result is publicly visible and before `drain` returns, with no transaction or
+lock held and must not touch these databases; an exception propagates
+unchanged and a retry never re-fires the callback for an already committed
+seq.
+
+### Receipts, producer confirmation and release
+
+```python
+progress = spool.progress("node-a")
+# {"released": 0, "applied": {"edge": 2, "global": 2}}
+
+receipt = spool.receipt("node-a", 1)
+# {"edge":   (("ok", 1), ("spill", None), ("stuck", None)),
+#  "global": (("ok", 1), ("spill", None), ("stuck", 2))}
+```
+
+Each tuple follows packet order and records the label actually admitted plus
+the **generation used at apply time**; an observation that wrote the shared
+`overflow` is `None`.  Receipts are frozen at application time, so reopening,
+a same-name label being re-admitted under a new generation, or a later
+rotation never changes them (a receipt can still name a generation that has
+since retired).  `receipt` raises `SpoolError("pending")` until **both**
+targets committed the seq, and `SpoolError("released")` after the prefix is
+released and cleaned.
+
+The producer saves every receipt it needs in its **own** durable storage and
+only then returns credit:
+
+```python
+spool.release("node-a", 1)   # both targets are at >= 1 -> returns 1
+spool.release("node-a", 1)   # replay of the current/earlier position -> 1
+spool.put("node-a", 3, ...)  # r is now 1, window 2 allows seqs 2..3 -> "queued"
+```
+
+`release(producer, through)` raises `SpoolError("not_delivered")` unless every
+destination has committed through `through`; in that case nothing is released
+and no window credit is added.  Releasing deletes the confirmed packets and
+their receipts from the spool and the bounded delivery markers from the
+targets, so steady-state disk use is bounded by `producers × window × 32
+observations × 128-byte labels` — no per-history-packet or per-observation
+record accumulates.  Replaying release or re-sending a released seq is safe
+and returns/acts on the current position.
+
+### Continuing after a missing receipt or a killed process
+
+- **Gap / reorder**: a `(0, "gap")` result is not an error — cache the earlier
+  seq with `put` and call `drain` again; the contiguous walk then proceeds.
+  Later cached packets for the same producer and other producers keep moving
+  on every target.
+- **Target capacity rejection**: `(through, "count_overflow")` leaves the
+  packet untouched on that target.  Repair it through the existing API (for
+  example `target.rotate(saturated_label, fresh_label)` after opening a
+  diagnostic window if needed), then call `drain` with the same packet; the
+  successful retry records the real generations/`overflow` in the receipt.
+- **Receipt not saved before exit / drain process killed**: the target commit,
+  marker and spool receipt/progress are all durable before `after_apply` (and
+  before `drain` returns).  Reopen `MetricSpool` with the same three paths
+  and configuration, call `progress`/`receipt` to recover the actual results,
+  save the receipts in producer storage, then `release`.  A concurrent or
+  retried `drain` converges to the same positions, applies no packet twice and
+  does not re-run `after_apply` for a seq already booked.  The cross-process
+  kill/recovery sequence is exercised in
+  `test_metric_spool.AcceptanceTwoCrossProcessTests`; the short Chinese
+  walkthrough `python3 -B spool_walkthrough.py` prints the whole gap →
+  rejection → repair → receipt → reopen → release loop with real values.
+
+The spool never freezes a target or a collection frame: while an
+`after_apply` callback is parked on a cross-process sync point, independent
+processes can still `observe` the target directly and other producers can
+`put`; an already open scrape frame keeps serving its frozen contents.  When a
+destination later goes through `handoff_to` to `frozen`/`closed`,
+`drain` reports `source_frozen`/`source_closed` at the next seq while
+receipts for still-unreleased earlier packets remain readable.
+
 ## Short-term overflow diagnostics and targeted capture
 
 When the shared `overflow` keeps growing, a short investigation can attribute
@@ -346,3 +520,15 @@ after reopen.  Measured on the development machine (CPython 3.11, SQLite
   then `api=8(retired,gen2)`, `worker=4(retired,gen3)`,
   `api=7(active,gen4)` with `overflow=3`; afterwards
   `retired=12`, `total=24`.
+- `test_metric_spool.py` mirrors the three spool acceptance scenarios with
+  real fork children and `multiprocessing.Event` sync points: the parked
+  `after_apply` kill plus two concurrent continuations book global seq 2
+  exactly once (`ok=31, stuck=32, overflow=4`), receipts keep the
+  pre-rotation global `ok` generation, and the global handoff reports
+  `source_frozen` then `source_closed` for seq 3 while the unreleased seq 2
+  receipt stays readable.  In the disk probe (window 2, two zero-slot
+  targets, 16 warm-up + 192 packets × 32 × 128-byte labels, every packet
+  delivered/receipted/released) the three databases' **net growth during
+  the sustained 192-packet phase is 0 bytes** (budget 128 KiB), and the spool
+  packet/receipt tables and target marker tables end empty with
+  `released=applied=208` on both ledgers.

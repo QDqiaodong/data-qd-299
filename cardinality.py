@@ -25,6 +25,7 @@
 # Retrying the same (source, target) pair after any process exit converges to
 # the same business result and applies the target merge at most once.
 
+import json
 import os
 import sqlite3
 import uuid
@@ -86,6 +87,29 @@ class HandoffError(Exception):
                                  exceed the signed 64-bit ceiling; nothing was
                                  applied and the source is writable again
       'target_inflow_full'     - the target already merged 64 distinct sources
+    """
+
+    def __init__(self, reason, message=None):
+        self.reason = reason
+        super().__init__(message or reason)
+
+
+class SpoolError(Exception):
+    """A persistent two-ledger spool protocol violation.
+
+    ``reason`` is one of:
+      'target_conflict'    - a destination name is bound to a different
+                              persistent target database identity, or a target
+                              database is already served by another spool
+      'packet_conflict'     - the same (producer, seq) was cached with
+                              different observations
+      'outside_window'      - the seq lies beyond the producer's credit window
+      'pending'             - a receipt was read before both targets committed
+                              the packet
+      'released'            - the seq's packet and receipts were released and
+                              cleaned up
+      'not_delivered'       - release(through) asked for a position some
+                              target has not committed yet
     """
 
     def __init__(self, reason, message=None):
@@ -1205,3 +1229,552 @@ def merge_overflow_reports(reports, *, expected_sources):
         'bounds': bounds,
         'omitted_upper': omitted_upper,
     }
+
+
+# ===========================================================================
+# Persistent buffer feeding one packet to two independent Counter ledgers.
+# ===========================================================================
+
+SPOOL_NAME_MAX_BYTES = 32
+SPOOL_PRODUCER_MAX = 8
+SPOOL_DESTINATION_COUNT = 2
+SPOOL_WINDOW_MIN = 1
+SPOOL_WINDOW_MAX = 32
+SPOOL_DRAIN_LIMIT_MIN = 1
+SPOOL_DRAIN_LIMIT_MAX = 32
+SPOOL_OBSERVATIONS_MIN = 1
+SPOOL_OBSERVATIONS_MAX = 32
+
+
+def _check_spool_name(name, what):
+    if not isinstance(name, str) or not name:
+        raise ValueError('%s must be a nonempty UTF-8 string' % what)
+    if len(name.encode('utf-8')) > SPOOL_NAME_MAX_BYTES:
+        raise ValueError('%s must be at most %d UTF-8 bytes'
+                         % (what, SPOOL_NAME_MAX_BYTES))
+    return name
+
+
+def _validate_spool_observations(observations):
+    """Validate a cached packet against the same input rules as observe()."""
+    if isinstance(observations, (str, bytes)) or \
+            not isinstance(observations, (tuple, list)) or \
+            not SPOOL_OBSERVATIONS_MIN <= len(observations) <= SPOOL_OBSERVATIONS_MAX:
+        raise ValueError('observations must be a tuple of 1..32 '
+                         '(label, increment) pairs')
+    normalized = []
+    for item in observations:
+        if not isinstance(item, (tuple, list)) or len(item) != 2:
+            raise ValueError('each observation must be a (label, increment) pair')
+        label, increment = item
+        _check_label(label)
+        if not _strict_int(increment) or not 1 <= increment <= MAX_COUNT:
+            raise ValueError('invalid increment')
+        normalized.append((label, increment))
+    return tuple(normalized)
+
+
+def _encode_packet(observations):
+    return json.dumps([[label, increment] for label, increment in observations],
+                      ensure_ascii=False, separators=(',', ':'))
+
+
+def _encode_receipt(receipt):
+    return json.dumps([[label, generation] for label, generation in receipt],
+                      ensure_ascii=False, separators=(',', ':'))
+
+
+class MetricSpool:
+    """Durable per-producer packet buffer with two independent delivery ledgers.
+
+    The spool database only keeps packets inside each producer's credit window
+    plus the receipts of packets not yet released; releasing a contiguous
+    prefix deletes every packet and receipt in it (and the small exactly-once
+    markers in the target databases).  Each packet is applied to a target in
+    that target's own single transaction together with a persistent delivery
+    marker keyed by this spool's identity, so concurrent drainers and retries
+    after process exit apply every packet to every target at most once.
+    """
+
+    def __init__(self, path, *, destinations, producers, window=16):
+        if not _strict_int(window) or \
+                not SPOOL_WINDOW_MIN <= window <= SPOOL_WINDOW_MAX:
+            raise ValueError('window must be an integer in 1..%d'
+                             % SPOOL_WINDOW_MAX)
+        if not isinstance(destinations, dict) or \
+                len(destinations) != SPOOL_DESTINATION_COUNT:
+            raise ValueError('destinations must be a dict with exactly two '
+                             'distinctly named Counters')
+
+        dest_items = []
+        target_real_paths = set()
+        for name, counter in destinations.items():
+            _check_spool_name(name, 'destination name')
+            if not isinstance(counter, Counter):
+                raise ValueError('destination %r must be an open Counter' % name)
+            if not _strict_int(counter.limit) or \
+                    not 0 <= counter.limit <= HANDOFF_LIMIT_MAX:
+                raise ValueError('destination %r limit must be an integer in '
+                                 '0..%d' % (name, HANDOFF_LIMIT_MAX))
+            real_path = os.path.realpath(counter.path)
+            if real_path in target_real_paths:
+                raise ValueError('the two destinations must be different '
+                                 'database files')
+            target_real_paths.add(real_path)
+            dest_items.append((name, counter, real_path))
+
+        if isinstance(producers, (str, bytes)) or \
+                not isinstance(producers, (tuple, list)) or \
+                not 1 <= len(producers) <= SPOOL_PRODUCER_MAX:
+            raise ValueError('producers must be a tuple of 1..%d distinct '
+                             'names' % SPOOL_PRODUCER_MAX)
+        producer_names = []
+        seen_producers = set()
+        for producer in producers:
+            _check_spool_name(producer, 'producer name')
+            if producer in seen_producers:
+                raise ValueError('producer names must be distinct')
+            seen_producers.add(producer)
+            producer_names.append(producer)
+
+        if not isinstance(path, (str, os.PathLike)):
+            raise ValueError('path must be a filesystem path')
+        self.path = os.path.realpath(os.fspath(path))
+        if self.path in target_real_paths:
+            raise ValueError('the spool database must be a different file from '
+                             'both destination databases')
+
+        self.window = window
+        self.producer_names = tuple(producer_names)
+        self._producer_set = set(producer_names)
+        self.destinations = dict(destinations)
+        self._destination_names = tuple(name for name, _, _ in dest_items)
+        self._destination_set = set(self._destination_names)
+        self.spool_identity = None
+
+        # Open or create the spool schema and reconcile the persisted config.
+        with self._db(write=True) as db:
+            db.execute('CREATE TABLE IF NOT EXISTS spool_config ('
+                       'id INTEGER PRIMARY KEY CHECK(id=1), '
+                       'spool_identity TEXT NOT NULL, window INTEGER NOT NULL)')
+            db.execute('CREATE TABLE IF NOT EXISTS spool_producers ('
+                       'name TEXT PRIMARY KEY) WITHOUT ROWID')
+            db.execute('CREATE TABLE IF NOT EXISTS spool_destinations ('
+                       'name TEXT PRIMARY KEY, target_identity TEXT NOT NULL, '
+                       'target_path TEXT NOT NULL, target_limit INTEGER NOT NULL)'
+                       ' WITHOUT ROWID')
+            db.execute('CREATE TABLE IF NOT EXISTS spool_state ('
+                       'producer TEXT PRIMARY KEY, released INTEGER NOT NULL '
+                       'DEFAULT 0) WITHOUT ROWID')
+            db.execute('CREATE TABLE IF NOT EXISTS spool_packets ('
+                       'producer TEXT NOT NULL, seq INTEGER NOT NULL, '
+                       'observations TEXT NOT NULL, '
+                       'PRIMARY KEY (producer, seq)) WITHOUT ROWID')
+            db.execute('CREATE TABLE IF NOT EXISTS spool_apply ('
+                       'destination TEXT NOT NULL, producer TEXT NOT NULL, '
+                       'applied INTEGER NOT NULL DEFAULT 0, '
+                       'PRIMARY KEY (destination, producer)) WITHOUT ROWID')
+            db.execute('CREATE TABLE IF NOT EXISTS spool_receipts ('
+                       'destination TEXT NOT NULL, producer TEXT NOT NULL, '
+                       'seq INTEGER NOT NULL, receipt TEXT NOT NULL, '
+                       'PRIMARY KEY (destination, producer, seq)) WITHOUT ROWID')
+
+            config = db.execute(
+                'SELECT spool_identity, window FROM spool_config WHERE id=1'
+            ).fetchone()
+            stored_producers = {row[0] for row in
+                                db.execute('SELECT name FROM spool_producers')}
+            stored_destinations = {
+                row[0]: (row[1], row[2], row[3])
+                for row in db.execute(
+                    'SELECT name, target_identity, target_path, target_limit '
+                    'FROM spool_destinations')
+            }
+
+            if config is None:
+                self.spool_identity = uuid.uuid4().hex
+                db.execute('INSERT INTO spool_config (id, spool_identity, window) '
+                           'VALUES (1, ?, ?)', (self.spool_identity, window))
+                db.executemany('INSERT INTO spool_producers (name) VALUES (?)',
+                               [(name,) for name in self.producer_names])
+                for producer in self.producer_names:
+                    db.execute('INSERT INTO spool_state (producer, released) '
+                               'VALUES (?, 0)', (producer,))
+                    for name in self._destination_names:
+                        db.execute('INSERT INTO spool_apply '
+                                   '(destination, producer, applied) VALUES (?, ?, 0)',
+                                   (name, producer))
+                bindings = []
+                for name, counter, real_path in dest_items:
+                    identity = self._read_target_identity(counter)
+                    bindings.append((name, identity, real_path, counter.limit))
+                db.executemany(
+                    'INSERT INTO spool_destinations '
+                    '(name, target_identity, target_path, target_limit) '
+                    'VALUES (?, ?, ?, ?)', bindings)
+                fresh = True
+            else:
+                self.spool_identity, stored_window = config
+                if stored_window != window:
+                    raise ValueError(
+                        'window %r differs from the persisted window %r'
+                        % (window, stored_window))
+                if stored_producers != self._producer_set or \
+                        len(stored_producers) != len(self.producer_names):
+                    raise ValueError(
+                        'producer set differs from the persisted configuration')
+                if set(stored_destinations) != self._destination_set:
+                    raise ValueError(
+                        'destination name set differs from the persisted '
+                        'configuration')
+                for name, counter, _real_path in dest_items:
+                    target_identity = self._read_target_identity(counter)
+                    bound_identity, _bound_path, bound_limit = \
+                        stored_destinations[name]
+                    if target_identity != bound_identity:
+                        raise SpoolError(
+                            'target_conflict',
+                            'destination %r is now bound to a different '
+                            'database identity' % name)
+                    if bound_limit != counter.limit:
+                        raise ValueError(
+                            'destination %r limit differs from the persisted '
+                            'binding' % name)
+                fresh = False
+
+        # Target-side exclusivity marker.  This is a separate database, so it
+        # is registered after the spool configuration commits; a target file
+        # already serving another spool is refused.
+        for name, counter, _real_path in dest_items:
+            self._register_target_binding(name, counter)
+
+    @contextmanager
+    def _db(self, *, write=False):
+        # Short connections per operation keep no lock across callbacks or
+        # user code; the busy timeout rides out concurrent processes.
+        with closing(sqlite3.connect(self.path, timeout=2)) as db, db:
+            db.execute('BEGIN IMMEDIATE' if write else 'BEGIN')
+            yield db
+
+    @staticmethod
+    def _read_target_identity(counter):
+        with closing(sqlite3.connect(counter.path, timeout=2)) as tdb:
+            row = tdb.execute(
+                'SELECT identity FROM db_identity WHERE id=1').fetchone()
+        if row is None:
+            raise ValueError('destination database has no persistent identity; '
+                             'open it with Counter first')
+        return row[0]
+
+    def _register_target_binding(self, name, counter):
+        with counter._db(write=True) as tdb:
+            tdb.execute(
+                'CREATE TABLE IF NOT EXISTS spool_targets ('
+                'spool_id TEXT PRIMARY KEY, spool_path TEXT NOT NULL, '
+                'dest_name TEXT NOT NULL) WITHOUT ROWID')
+            own = tdb.execute(
+                'SELECT 1 FROM spool_targets WHERE spool_id=?',
+                (self.spool_identity,)).fetchone()
+            if own is None:
+                other = tdb.execute(
+                    'SELECT spool_id FROM spool_targets').fetchone()
+                if other is not None and other[0] != self.spool_identity:
+                    raise SpoolError(
+                        'target_conflict',
+                        'target database %r is already bound to another spool'
+                        % counter.path)
+                tdb.execute(
+                    'INSERT INTO spool_targets (spool_id, spool_path, dest_name) '
+                    'VALUES (?, ?, ?)',
+                    (self.spool_identity, self.path, name))
+            else:
+                tdb.execute(
+                    'UPDATE spool_targets SET spool_path=?, dest_name=? '
+                    'WHERE spool_id=?',
+                    (self.path, name, self.spool_identity))
+
+    def _check_producer(self, producer):
+        if not isinstance(producer, str) or producer not in self._producer_set:
+            raise ValueError('unknown producer: %r' % (producer,))
+
+    def _applied_position(self, db, destination, producer):
+        row = db.execute(
+            'SELECT applied FROM spool_apply WHERE destination=? AND producer=?',
+            (destination, producer)).fetchone()
+        return row[0] if row is not None else 0
+
+    # ------------------------------------------------------------- buffering
+
+    def put(self, producer, seq, observations):
+        """Cache one whole packet for a producer.
+
+        Returns ``'queued'`` for a new packet, ``'duplicate'`` for a
+        still-buffered identical re-delivery, and ``'released'`` for a legal
+        seq at or below the producer's released position.  Same seq with
+        different content raises ``SpoolError('packet_conflict')``; a seq past
+        the credit window raises ``SpoolError('outside_window')``.
+        """
+        self._check_producer(producer)
+        _check_positive_int64(seq, 'seq')
+        normalized = _validate_spool_observations(observations)
+        payload = _encode_packet(normalized)
+
+        with self._db(write=True) as db:
+            released = db.execute(
+                'SELECT released FROM spool_state WHERE producer=?',
+                (producer,)).fetchone()[0]
+            if seq <= released:
+                # The prefix was confirmed and cleaned; no old packet is kept
+                # and content is intentionally not compared.
+                return 'released'
+            if seq > released + self.window:
+                raise SpoolError(
+                    'outside_window',
+                    'seq %d is outside the window %d..%d after released=%d'
+                    % (seq, released + 1, released + self.window, released))
+            existing = db.execute(
+                'SELECT observations FROM spool_packets '
+                'WHERE producer=? AND seq=?', (producer, seq)).fetchone()
+            if existing is not None:
+                if existing[0] == payload:
+                    return 'duplicate'
+                raise SpoolError(
+                    'packet_conflict',
+                    'same (producer=%r, seq=%d) carries different observations'
+                    % (producer, seq))
+            db.execute(
+                'INSERT INTO spool_packets (producer, seq, observations) '
+                'VALUES (?, ?, ?)', (producer, seq, payload))
+            return 'queued'
+
+    # -------------------------------------------------------------- delivery
+
+    def _apply_packet_to_target(self, counter, producer, seq, payload):
+        """Apply one cached packet to one Counter in a single target tx.
+
+        The target-side marker makes the application exactly-once across
+        concurrent drainers and process exits; the marker carries the
+        receipt captured at the real apply so a crash between the target
+        commit and the spool record can recover the exact generations.
+        Returns ``(applied_here, receipt_tuple)``.
+        """
+        observations = tuple(
+            (label, increment) for label, increment in json.loads(payload))
+        marker_args = (self.spool_identity, producer, seq)
+        with counter._db(write=True) as tdb:
+            # Raises HandoffError(source_frozen/source_closed) before any
+            # packet work; the packet transaction then rolls back untouched.
+            counter._require_writable(tdb)
+            tdb.execute(
+                'CREATE TABLE IF NOT EXISTS spool_delivery_markers ('
+                'spool_id TEXT NOT NULL, producer TEXT NOT NULL, seq INTEGER '
+                'NOT NULL, receipt TEXT NOT NULL, PRIMARY KEY '
+                '(spool_id, producer, seq)) WITHOUT ROWID')
+            marked = tdb.execute(
+                'SELECT receipt FROM spool_delivery_markers '
+                'WHERE spool_id=? AND producer=? AND seq=?',
+                marker_args).fetchone()
+            if marked is not None:
+                receipt = tuple(
+                    (label, generation)
+                    for label, generation in json.loads(marked[0]))
+                return False, receipt
+
+            receipt = []
+            for label, increment in observations:
+                admitted = counter._observe_in_tx(tdb, label, increment)
+                if admitted is None:
+                    # The observation wrote the shared overflow; the diagnostic
+                    # window contribution (if any) is part of this same tx.
+                    receipt.append((label, None))
+                else:
+                    generation = tdb.execute(
+                        'SELECT generation FROM counters WHERE label=?',
+                        (label,)).fetchone()[0]
+                    receipt.append((label, generation))
+            receipt_text = _encode_receipt(receipt)
+            tdb.execute(
+                'INSERT INTO spool_delivery_markers '
+                '(spool_id, producer, seq, receipt) VALUES (?, ?, ?, ?)',
+                (*marker_args, receipt_text))
+        return True, receipt
+
+    def drain(self, destination, producer, limit=32, *, after_apply=None):
+        """Forward contiguous packets for one destination/producer.
+
+        Returns ``(through, blocked)``.  ``through`` is the destination's
+        persisted contiguous committed position.  ``blocked`` is
+        ``'gap'`` (next seq not cached), ``'count_overflow'`` (a count or
+        generation ceiling rejected the whole packet atomically),
+        ``'source_frozen'`` / ``'source_closed'`` (the target handoff
+        lifecycle), or ``None`` when the per-call packet limit was reached.
+        """
+        if destination not in self._destination_set:
+            raise ValueError('unknown destination: %r' % (destination,))
+        self._check_producer(producer)
+        if not _strict_int(limit) or \
+                not SPOOL_DRAIN_LIMIT_MIN <= limit <= SPOOL_DRAIN_LIMIT_MAX:
+            raise ValueError('limit must be an integer in 1..%d'
+                             % SPOOL_DRAIN_LIMIT_MAX)
+        if after_apply is not None and not callable(after_apply):
+            raise ValueError('after_apply must be callable')
+
+        counter = self.destinations[destination]
+        submitted = 0
+        while True:
+            if submitted >= limit:
+                with self._db() as db:
+                    through = self._applied_position(db, destination, producer)
+                return through, None
+
+            with self._db() as db:
+                through = self._applied_position(db, destination, producer)
+                next_seq = through + 1
+                packet = db.execute(
+                    'SELECT observations FROM spool_packets '
+                    'WHERE producer=? AND seq=?',
+                    (producer, next_seq)).fetchone()
+
+            if packet is None:
+                # No next packet: never skip ahead, even if later seqs are
+                # already buffered for this producer.
+                return through, 'gap'
+
+            try:
+                applied_here, receipt = self._apply_packet_to_target(
+                    counter, producer, next_seq, packet[0])
+            except HandoffError as exc:
+                if exc.reason == 'source_frozen':
+                    return through, 'source_frozen'
+                if exc.reason == 'source_closed':
+                    return through, 'source_closed'
+                raise
+            except OverflowError:
+                # The target transaction rolled the whole packet back: no
+                # count, generation, diagnostic, marker or position change.
+                return through, 'count_overflow'
+
+            # The target result is public; now durably record the receipt and
+            # advance the contiguous position in the spool.  The upsert is
+            # idempotent so a concurrent drainer that recovered the marker
+            # converges on the same row.
+            with self._db(write=True) as db:
+                db.execute(
+                    'INSERT INTO spool_receipts '
+                    '(destination, producer, seq, receipt) VALUES (?, ?, ?, ?) '
+                    'ON CONFLICT(destination, producer, seq) DO UPDATE SET '
+                    'receipt=excluded.receipt',
+                    (destination, producer, next_seq,
+                     _encode_receipt(receipt)))
+                current = self._applied_position(db, destination, producer)
+                if current < next_seq:
+                    db.execute(
+                        'UPDATE spool_apply SET applied=? '
+                        'WHERE destination=? AND producer=?',
+                        (next_seq, destination, producer))
+            submitted += 1
+
+            # Runs only for the call whose target transaction actually made
+            # the packet book.  No transaction or lock is held here and the
+            # callback must not touch these databases; a raise propagates
+            # unchanged while the committed result stays recoverable.
+            if applied_here and after_apply is not None:
+                after_apply(destination, producer, next_seq)
+
+    # ------------------------------------------------------------- receipts
+
+    def progress(self, producer):
+        """Return ``{'released': r, 'applied': {destination: position}}``."""
+        self._check_producer(producer)
+        with self._db() as db:
+            released = db.execute(
+                'SELECT released FROM spool_state WHERE producer=?',
+                (producer,)).fetchone()[0]
+            applied = {
+                name: self._applied_position(db, name, producer)
+                for name in self._destination_names
+            }
+        return {'released': released, 'applied': applied}
+
+    def receipt(self, producer, seq):
+        """Return the persisted per-target receipts for an unreleased packet.
+
+        Shape: ``{destination: ((label, generation_or_none), ...)}`` in
+        packet order.  Raises ``SpoolError('pending')`` until both targets
+        committed, and ``SpoolError('released')`` once the prefix was
+        released and cleaned.
+        """
+        self._check_producer(producer)
+        _check_positive_int64(seq, 'seq')
+        with self._db() as db:
+            released = db.execute(
+                'SELECT released FROM spool_state WHERE producer=?',
+                (producer,)).fetchone()[0]
+            if seq <= released:
+                raise SpoolError('released')
+            result = {}
+            for name in self._destination_names:
+                row = db.execute(
+                    'SELECT receipt FROM spool_receipts '
+                    'WHERE destination=? AND producer=? AND seq=?',
+                    (name, producer, seq)).fetchone()
+                if row is None:
+                    raise SpoolError('pending')
+                result[name] = tuple(
+                    (label, generation)
+                    for label, generation in json.loads(row[0]))
+        return result
+
+    # -------------------------------------------------------------- release
+
+    def _delete_target_markers(self, counter, producer, through):
+        """Remove exactly-once markers for a released prefix (retryable)."""
+        with counter._db(write=True) as tdb:
+            tdb.execute(
+                'DELETE FROM spool_delivery_markers '
+                'WHERE spool_id=? AND producer=? AND seq<=?',
+                (self.spool_identity, producer, through))
+
+    def release(self, producer, through):
+        """Release a contiguous receipt-confirmed prefix.
+
+        Both targets must already have committed through ``through``;
+        otherwise ``SpoolError('not_delivered')`` is raised and no credit or
+        packet is removed.  Releasing the current or an earlier position is
+        idempotent and returns the current released position.
+        """
+        self._check_producer(producer)
+        if not _strict_int(through) or through < 0:
+            raise ValueError('through must be a nonnegative integer position')
+
+        with self._db(write=True) as db:
+            released = db.execute(
+                'SELECT released FROM spool_state WHERE producer=?',
+                (producer,)).fetchone()[0]
+            if through > released:
+                for name in self._destination_names:
+                    applied = self._applied_position(db, name, producer)
+                    if applied < through:
+                        raise SpoolError(
+                            'not_delivered',
+                            'destination %r has only committed through %d'
+                            % (name, applied))
+                db.execute(
+                    'UPDATE spool_state SET released=? WHERE producer=?',
+                    (through, producer))
+                db.execute(
+                    'DELETE FROM spool_receipts WHERE producer=? AND seq<=?',
+                    (producer, through))
+                db.execute(
+                    'DELETE FROM spool_packets WHERE producer=? AND seq<=?',
+                    (producer, through))
+                new_released = through
+            else:
+                new_released = released
+
+        # Bounded cleanup of target-side markers.  This is spool bookkeeping
+        # on our own marker table; the call is idempotent so a failure here
+        # is retried by replaying release().
+        for counter in self.destinations.values():
+            self._delete_target_markers(counter, producer, new_released)
+        return new_released
