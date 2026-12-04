@@ -13,6 +13,12 @@
 # New in this version:
 #   Counter.handoff_to(target, *, before_apply=None, after_apply=None)
 #   HandoffError with a .reason attribute.
+# New in this version:
+#   MetricArchive(path, *, sources) with ArchiveError(.reason)
+#     - ordered-by-tick archive of paged Counter frames for 1..8 named sources,
+#       out-of-order late fills with frame-id/generation chain checks, a
+#       64-tick advance() retention window and check() continuous-threshold
+#       breach/clear/unknown judgement.
 #
 # All state lives in one local SQLite database; only the Python standard library
 # is used.  Every write entry point takes a short BEGIN IMMEDIATE transaction;
@@ -25,10 +31,13 @@
 # Retrying the same (source, target) pair after any process exit converges to
 # the same business result and applies the target merge at most once.
 
+import hashlib
 import json
 import os
 import sqlite3
+import struct
 import uuid
+import zlib
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 
@@ -49,6 +58,16 @@ MAX_WINDOW_CAPACITY = 64
 MAX_CAPTURE_LIMIT = 64
 MAX_SAMPLE_BYTES = 512
 MAX_MERGED_REPORTS = 8
+
+# Cross-node frame archive (MetricArchive).
+ARCHIVE_SOURCE_MIN = 1
+ARCHIVE_SOURCE_MAX = 8
+ARCHIVE_SOURCE_NAME_MAX_BYTES = 32
+ARCHIVE_RETENTION_TICKS = 64   # usable window after advance(L): [L-63, L]
+ARCHIVE_MAX_ACTIVE_ROWS = 16384
+ARCHIVE_MAX_RETIRED_ROWS = 64
+ARCHIVE_PAGE_MAX_ROWS = MAX_PAGE_SIZE
+ARCHIVE_CANONICAL_MAGIC = b'MA1'
 
 
 def _strict_int(value):
@@ -110,6 +129,27 @@ class SpoolError(Exception):
                               cleaned up
       'not_delivered'       - release(through) asked for a position some
                               target has not committed yet
+    """
+
+    def __init__(self, reason, message=None):
+        self.reason = reason
+        super().__init__(message or reason)
+
+
+class ArchiveError(Exception):
+    """A frame archive protocol or consistency violation.
+
+    ``reason`` is one of:
+      'incomplete_frame' - a page stream ended after a non-final page without
+                           the cursor-None end page
+      'frame_conflict'   - the same (source, tick) was re-fed with a different
+                           frame id/content fingerprint, a frame id violates
+                           coordinate ordering or the evicted high-water mark,
+                           or an eligible adjacent frame pair violates the
+                           generation continuity rules
+      'expired'          - the coordinate lies before the committed retention
+                           window
+      'future'           - the coordinate lies beyond the last advanced tick
     """
 
     def __init__(self, reason, message=None):
@@ -1778,3 +1818,741 @@ class MetricSpool:
         for counter in self.destinations.values():
             self._delete_target_markers(counter, producer, new_released)
         return new_released
+
+
+# ===========================================================================
+# Cross-node frozen-frame archive with contiguous-threshold judgement.
+# ===========================================================================
+#
+# Each MetricArchive binds 1..8 operator-maintained source names to one
+# Counter each.  Frames arrive paged and possibly out of order keyed by
+# (source, logical tick).  A frame's rows are canonicalized independently of
+# page boundaries, fingerprinted (SHA-256 over overflow + ordered records)
+# and stored as one zlib-compressed canonical blob per (source, tick): the
+# repetition of long labels across the 64-tick retention window keeps the
+# on-disk state bounded while every check scans only the frames an interval
+# needs and extracts just the requested label's generations.  All of an
+# ingest's validation and chain checks happen inside one write transaction;
+# nothing is visible until the full page stream has been consumed and the
+# commit lands, so a truncated feed or a process exit leaves only previously
+# committed evidence.
+
+def _check_archive_source_name(name):
+    if not isinstance(name, str) or not name:
+        raise ValueError('source name must be a nonempty UTF-8 string')
+    byte_len = len(name.encode('utf-8'))
+    if not ARCHIVE_SOURCE_NAME_MAX_BYTES >= byte_len:
+        raise ValueError('source name must be at most %d UTF-8 bytes'
+                         % ARCHIVE_SOURCE_NAME_MAX_BYTES)
+    return name
+
+
+def _encode_archive_varint(value):
+    """Unsigned LEB128-style varint for canonical frame records."""
+    out = bytearray()
+    while True:
+        byte = value & 0x7F
+        value >>= 7
+        if value:
+            out.append(byte | 0x80)
+        else:
+            out.append(byte)
+            return bytes(out)
+
+
+def _encode_archive_record(generation, label_bytes, count, retired):
+    return (_encode_archive_varint(generation)
+            + _encode_archive_varint(len(label_bytes))
+            + label_bytes
+            + _encode_archive_varint(count)
+            + bytes((1 if retired else 0,)))
+
+
+class _CanonicalReader:
+    """Streaming parser for one compressed canonical frame blob.
+
+    Compressed input is pumped through ``decompress(max_length=...)`` in
+    small output pieces and records are consumed as soon as complete, so the
+    live Python buffer stays at a few KiB even for a maximum-size frame.
+    """
+
+    _INPUT_CHUNK = 4096
+    _OUTPUT_CHUNK = 4096
+    _COMPACT_AT = 4096
+
+    def __init__(self, blob):
+        self._decoder = zlib.decompressobj()
+        self._blob = blob
+        self._in_pos = 0
+        self._tail = b''          # compressed input left by max_length calls
+        self._buf = bytearray()   # decompressed bytes not yet parsed
+        self._read_pos = 0
+        self._eof = False
+
+    def _pump(self):
+        """Append at most one bounded chunk of decompressed output."""
+        if self._eof:
+            return
+        data = self._tail
+        if not data:
+            if self._in_pos >= len(self._blob):
+                tail_output = self._decoder.flush()
+                if tail_output:
+                    self._buf.extend(tail_output)
+                self._eof = True
+                return
+            data = self._blob[self._in_pos:self._in_pos + self._INPUT_CHUNK]
+            self._in_pos += len(data)
+        output = self._decoder.decompress(data, self._OUTPUT_CHUNK)
+        if output:
+            self._buf.extend(output)
+        self._tail = self._decoder.unconsumed_tail
+        if self._decoder.eof and not self._tail:
+            tail_output = self._decoder.flush()
+            if tail_output:
+                self._buf.extend(tail_output)
+            self._eof = True
+
+    def _compact(self):
+        if self._read_pos >= self._COMPACT_AT \
+                and self._read_pos * 2 >= len(self._buf):
+            del self._buf[:self._read_pos]
+            self._read_pos = 0
+
+    def _ensure(self, size):
+        while len(self._buf) - self._read_pos < size:
+            if self._eof:
+                return False
+            self._pump()
+        self._compact()
+        return True
+
+    def read_exact(self, size):
+        if size == 0:
+            return b''
+        if not self._ensure(size):
+            return None
+        data = bytes(self._buf[self._read_pos:self._read_pos + size])
+        self._read_pos += size
+        return data
+
+    def read_varint(self):
+        value = 0
+        shift = 0
+        while True:
+            if not self._ensure(1):
+                return None
+            byte = self._buf[self._read_pos]
+            self._read_pos += 1
+            value |= (byte & 0x7F) << shift
+            if not (byte & 0x80):
+                return value
+            shift += 7
+            if shift > 70:
+                raise ValueError('invalid canonical frame varint')
+
+
+def iter_archive_records(blob):
+    """Yield ``(generation, label_bytes, count, retired_bool)`` in gen order."""
+    reader = _CanonicalReader(blob)
+    if reader.read_exact(len(ARCHIVE_CANONICAL_MAGIC)) != ARCHIVE_CANONICAL_MAGIC:
+        raise ValueError('invalid archive frame blob magic')
+    overflow_bytes = reader.read_exact(8)
+    if not overflow_bytes or len(overflow_bytes) != 8:
+        raise ValueError('truncated archive frame header')
+    while True:
+        generation = reader.read_varint()
+        if generation is None:
+            return
+        label_len = reader.read_varint()
+        label = reader.read_exact(label_len) if label_len is not None else None
+        count = reader.read_varint()
+        state_byte = reader.read_exact(1)
+        if label_len is None or label is None or count is None or state_byte is None:
+            raise ValueError('truncated archive frame record')
+        yield generation, label, count, state_byte[0] == 1
+
+
+def _validate_adjacent_boundary(old_blob, new_blob):
+    """Check the generation continuity rules for one eligible adjacent pair.
+
+    The pair is only considered when the two frame ids are exactly consecutive
+    (caller decides).  ``old_blob`` is the earlier-tick frame.  Both canonical
+    streams are generation-ordered, so the check is a streaming merge and never
+    materializes either frame's row set.
+    """
+    old_iter = iter_archive_records(old_blob)
+    new_iter = iter_archive_records(new_blob)
+    try:
+        old = next(old_iter)
+    except StopIteration:
+        return
+    new = next(new_iter, None)
+    while True:
+        old_gen, old_label, old_count, old_retired = old
+        while new is not None and new[0] < old_gen:
+            new = next(new_iter, None)
+        if new is None or new[0] > old_gen:
+            # The old generation has no counterpart in the later frame.
+            if not old_retired:
+                raise ArchiveError(
+                    'frame_conflict',
+                    'active generation %d of the earlier frame is missing '
+                    'from the next frame' % old_gen)
+            # A retired generation simply disappears from later frames.
+        else:
+            new_gen, new_label, new_count, _new_retired = new
+            if new_label != old_label:
+                raise ArchiveError(
+                    'frame_conflict',
+                    'generation %d is bound to different labels across '
+                    'adjacent frames' % old_gen)
+            if old_retired:
+                raise ArchiveError(
+                    'frame_conflict',
+                    'retired generation %d reappears in a later frame' % old_gen)
+            if new_count < old_count:
+                raise ArchiveError(
+                    'frame_conflict',
+                    'count regressed for generation %d (%d -> %d)'
+                    % (old_gen, old_count, new_count))
+            new = next(new_iter, None)
+        try:
+            old = next(old_iter)
+        except StopIteration:
+            return
+
+
+class MetricArchive:
+    """SQLite archive of paged Counter frames keyed by ``(source, tick)``.
+
+    Construct with the fixed operator roster ``sources`` (1..8 distinct names
+    of 1..32 UTF-8 bytes each).  Reopening the same file requires the same
+    source set; tuple order may differ.
+    """
+
+    def __init__(self, path, *, sources):
+        if isinstance(sources, (str, bytes)) or \
+                not isinstance(sources, (tuple, list)):
+            raise ValueError('sources must be a tuple of 1..8 distinct names')
+        names = tuple(sources)
+        if not ARCHIVE_SOURCE_MIN <= len(names) <= ARCHIVE_SOURCE_MAX:
+            raise ValueError('sources must contain %d..%d distinct names'
+                             % (ARCHIVE_SOURCE_MIN, ARCHIVE_SOURCE_MAX))
+        seen = set()
+        for name in names:
+            _check_archive_source_name(name)
+            if name in seen:
+                raise ValueError('source names must be distinct: %r' % (name,))
+            seen.add(name)
+        if not isinstance(path, (str, os.PathLike)):
+            raise ValueError('path must be a filesystem path')
+        self.path = os.path.realpath(os.fspath(path))
+        self._sources = names
+        self._source_set = set(names)
+
+        with closing(sqlite3.connect(self.path, timeout=30)) as conn:
+            conn.execute('PRAGMA busy_timeout=30000')
+            conn.execute('BEGIN IMMEDIATE')
+            conn.execute(
+                'CREATE TABLE IF NOT EXISTS archive_meta ('
+                'id INTEGER PRIMARY KEY CHECK(id=1), '
+                'latest_tick INTEGER)')
+            conn.execute(
+                'CREATE TABLE IF NOT EXISTS archive_sources ('
+                'name TEXT PRIMARY KEY, '
+                'max_evicted_fid INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID')
+            conn.execute(
+                'CREATE TABLE IF NOT EXISTS archive_frames ('
+                'source TEXT NOT NULL, '
+                'tick INTEGER NOT NULL, '
+                'frame_id INTEGER NOT NULL, '
+                'overflow INTEGER NOT NULL, '
+                'fingerprint TEXT NOT NULL, '
+                'active_rows INTEGER NOT NULL, '
+                'retired_rows INTEGER NOT NULL, '
+                'blob BLOB NOT NULL, '
+                'PRIMARY KEY (source, tick)) WITHOUT ROWID')
+            # Covering index for the tick-range metadata scans used by check;
+            # the large blob column stays in the PK table.
+            conn.execute(
+                'CREATE INDEX IF NOT EXISTS archive_frames_tick '
+                'ON archive_frames (tick, source, frame_id)')
+
+            stored = {row[0] for row in
+                      conn.execute('SELECT name FROM archive_sources')}
+            if not stored:
+                conn.executemany(
+                    'INSERT INTO archive_sources (name, max_evicted_fid) '
+                    'VALUES (?, 0)', [(name,) for name in names])
+                conn.execute(
+                    'INSERT INTO archive_meta (id, latest_tick) VALUES (1, NULL)')
+            elif stored != self._source_set or len(stored) != len(names):
+                # Close without commit: the schema creation is harmless but the
+                # configuration mismatch must leave the persisted roster.
+                raise ValueError(
+                    'source set %r differs from the persisted archive '
+                    'configuration %r' % (sorted(names), sorted(stored)))
+            conn.commit()
+
+    # ------------------------------------------------------------- retention
+
+    def advance(self, latest_tick):
+        """Advance the committed retention frontier to ``latest_tick``.
+
+        The usable coordinate window afterwards is
+        ``[max(1, latest_tick - 63), latest_tick]``.  Repeating the same tick
+        is idempotent; moving backwards raises ``ValueError``.  Frames and
+        their evidence below the new lower bound are deleted in one
+        transaction and can never be read back or refilled from old frames.
+        Returns the committed ``(lower, latest)`` window.
+        """
+        _check_positive_int64(latest_tick, 'latest_tick')
+        conn = sqlite3.connect(self.path, timeout=30)
+        try:
+            conn.execute('PRAGMA busy_timeout=30000')
+            conn.execute('BEGIN IMMEDIATE')
+            current = conn.execute(
+                'SELECT latest_tick FROM archive_meta WHERE id=1').fetchone()[0]
+            if current is not None and latest_tick < current:
+                raise ValueError(
+                    'advance tick %d is behind the committed frontier %d'
+                    % (latest_tick, current))
+            lower = max(1, latest_tick - (ARCHIVE_RETENTION_TICKS - 1))
+            conn.execute('UPDATE archive_meta SET latest_tick=? WHERE id=1',
+                         (latest_tick,))
+            # Remember the highest frame id removed per source so a later
+            # in-window feed cannot reuse or precede an evicted frame id.
+            evicted = conn.execute(
+                'SELECT source, MAX(frame_id) FROM archive_frames '
+                'WHERE tick < ? GROUP BY source', (lower,)).fetchall()
+            for source, max_frame_id in evicted:
+                conn.execute(
+                    'DELETE FROM archive_frames WHERE source=? AND tick < ?',
+                    (source, lower))
+                conn.execute(
+                    'UPDATE archive_sources SET max_evicted_fid='
+                    'MAX(max_evicted_fid, ?) WHERE name=?',
+                    (max_frame_id, source))
+            conn.commit()
+            return (lower, latest_tick)
+        except BaseException:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    def _window_lower(self, latest):
+        if latest is None:
+            return None
+        return max(1, latest - (ARCHIVE_RETENTION_TICKS - 1))
+
+    # ---------------------------------------------------------------- ingest
+
+    def ingest(self, source, tick, frame_id, overflow, pages):
+        """Import one complete frozen frame for ``source`` at logical ``tick``.
+
+        Returns ``True`` for a newly committed position and ``False`` when the
+        exact same frame (frame id, overflow and all row content, independent
+        of paging) is replayed.  Raises ``ArchiveError`` with
+        ``reason='incomplete_frame'`` / ``'frame_conflict'`` /
+        ``'expired'`` / ``'future'`` and ``ValueError`` for bad parameters or
+        page structure.  Exceptions raised by the ``pages`` iterator propagate
+        unchanged and leave no committed evidence.
+        """
+        if source not in self._source_set:
+            raise ValueError('unknown archive source: %r' % (source,))
+        _check_positive_int64(tick, 'tick')
+        _check_positive_int64(frame_id, 'frame_id')
+        if type(overflow) is not int or isinstance(overflow, bool) \
+                or overflow < 0 or overflow > MAX_COUNT:
+            raise ValueError(
+                'overflow must be a nonnegative signed 64-bit integer')
+
+        conn = sqlite3.connect(self.path, timeout=30)
+        try:
+            conn.execute('PRAGMA busy_timeout=30000')
+            conn.execute('BEGIN IMMEDIATE')
+
+            latest = conn.execute(
+                'SELECT latest_tick FROM archive_meta WHERE id=1').fetchone()[0]
+            lower = self._window_lower(latest)
+            # Range rejection happens before a single page is consumed.
+            if lower is not None and tick < lower:
+                raise ArchiveError(
+                    'expired',
+                    'tick %d is below the retained lower bound %d'
+                    % (tick, lower))
+            if latest is not None and tick > latest:
+                raise ArchiveError(
+                    'future',
+                    'tick %d is beyond the advanced frontier %d'
+                    % (tick, latest))
+
+            evicted_fid = conn.execute(
+                'SELECT max_evicted_fid FROM archive_sources WHERE name=?',
+                (source,)).fetchone()[0]
+            if frame_id <= evicted_fid:
+                raise ArchiveError(
+                    'frame_conflict',
+                    'frame id %d reuses or precedes the evicted frame id '
+                    'high-water mark %d for source %r'
+                    % (frame_id, evicted_fid, source))
+
+            existing = conn.execute(
+                'SELECT frame_id, fingerprint FROM archive_frames '
+                'WHERE source=? AND tick=?', (source, tick)).fetchone()
+            predecessor = conn.execute(
+                'SELECT tick, frame_id FROM archive_frames '
+                'WHERE source=? AND tick < ? ORDER BY tick DESC LIMIT 1',
+                (source, tick)).fetchone()
+            successor = conn.execute(
+                'SELECT tick, frame_id FROM archive_frames '
+                'WHERE source=? AND tick > ? ORDER BY tick ASC LIMIT 1',
+                (source, tick)).fetchone()
+
+            # Frame ids must grow strictly with logical coordinates.
+            if predecessor is not None and frame_id <= predecessor[1]:
+                raise ArchiveError(
+                    'frame_conflict',
+                    'frame id %d at tick %d is not after predecessor frame '
+                    'id %d at tick %d'
+                    % (frame_id, tick, predecessor[1], predecessor[0]))
+            if successor is not None and frame_id >= successor[1]:
+                raise ArchiveError(
+                    'frame_conflict',
+                    'frame id %d at tick %d is not before successor frame '
+                    'id %d at tick %d'
+                    % (frame_id, tick, successor[1], successor[0]))
+
+            # ---- consume and validate the page stream -------------------
+            try:
+                page_iter = iter(pages)
+            except TypeError as exc:
+                raise ValueError(
+                    'pages must be an iterable of (rows, next_after) pairs'
+                ) from exc
+
+            hasher = hashlib.sha256()
+            compressor = zlib.compressobj(9, zlib.DEFLATED, zlib.MAX_WBITS)
+            prefix = ARCHIVE_CANONICAL_MAGIC + struct.pack('>q', overflow)
+            hasher.update(prefix)
+            compressed = bytearray()
+            compressed.extend(compressor.compress(prefix))
+
+            total_rows = 0
+            active_rows = 0
+            retired_rows = 0
+            previous_generation = 0
+            page_index = 0
+
+            while True:
+                try:
+                    page_item = next(page_iter)
+                except StopIteration:
+                    if page_index == 0:
+                        raise ArchiveError(
+                            'incomplete_frame', 'no page was delivered')
+                    raise ArchiveError(
+                        'incomplete_frame',
+                        'page stream ended after a non-final page')
+                page_index += 1
+
+                if not isinstance(page_item, (tuple, list)) \
+                        or len(page_item) != 2:
+                    raise ValueError(
+                        'each page must be a (rows, next_after) pair')
+                page_rows, cursor = page_item
+                if cursor is not None:
+                    _check_positive_int64(cursor, 'next_after')
+
+                try:
+                    row_iter = iter(page_rows)
+                except TypeError as exc:
+                    raise ValueError('page rows must be an iterable') from exc
+
+                page_row_count = 0
+                page_last_generation = None
+                for row in row_iter:
+                    try:
+                        generation, label, count, state = row
+                    except (TypeError, ValueError) as exc:
+                        raise ValueError(
+                            'each row must be a (generation, label, count, '
+                            'state) tuple') from exc
+                    _check_positive_int64(generation, 'generation')
+                    _check_label(label)
+                    if type(count) is not int or isinstance(count, bool) \
+                            or count < 0 or count > MAX_COUNT:
+                        raise ValueError(
+                            'row count must be a nonnegative signed 64-bit '
+                            'integer')
+                    if state not in ('active', 'retired'):
+                        raise ValueError(
+                            'row state must be %r or %r'
+                            % ('active', 'retired'))
+                    if generation <= previous_generation:
+                        raise ValueError(
+                            'row generations must be positive and strictly '
+                            'increasing across pages')
+                    label_bytes = label.encode('utf-8')
+                    record = _encode_archive_record(
+                        generation, label_bytes, count,
+                        state == 'retired')
+                    hasher.update(record)
+                    compressed.extend(compressor.compress(record))
+                    previous_generation = generation
+                    page_last_generation = generation
+                    page_row_count += 1
+                    total_rows += 1
+                    if state == 'active':
+                        active_rows += 1
+                        if active_rows > ARCHIVE_MAX_ACTIVE_ROWS:
+                            raise ValueError(
+                                'a frame may contain at most %d active rows'
+                                % ARCHIVE_MAX_ACTIVE_ROWS)
+                    else:
+                        retired_rows += 1
+                        if retired_rows > ARCHIVE_MAX_RETIRED_ROWS:
+                            raise ValueError(
+                                'a frame may contain at most %d retired rows'
+                                % ARCHIVE_MAX_RETIRED_ROWS)
+
+                if page_row_count > ARCHIVE_PAGE_MAX_ROWS:
+                    raise ValueError(
+                        'a page may contain at most %d rows'
+                        % ARCHIVE_PAGE_MAX_ROWS)
+
+                if cursor is not None:
+                    # A non-final page must be non-empty and its cursor is
+                    # exactly its last row generation.
+                    if page_row_count == 0:
+                        raise ValueError(
+                            'a non-final page with a next_after cursor must '
+                            'be non-empty')
+                    if cursor != page_last_generation:
+                        raise ValueError(
+                            'next_after must equal the generation of the '
+                            'last row on its page')
+                    # The next loop iteration either yields the final page or
+                    # exhausts the stream -> incomplete_frame.
+                    continue
+
+                # cursor is None: this is declared the final page.
+                if page_row_count == 0 and total_rows != 0:
+                    raise ValueError(
+                        'an empty final page is only legal for an empty '
+                        'frame consisting of that single empty page')
+                try:
+                    extra = next(page_iter)
+                except StopIteration:
+                    break
+                raise ValueError(
+                    'unexpected additional page after the cursor-None final '
+                    'page: %r' % (extra,))
+
+            compressed.extend(compressor.flush())
+            frame_blob = bytes(compressed)
+            fingerprint = hasher.hexdigest()
+
+            if existing is not None:
+                if existing[0] == frame_id and existing[1] == fingerprint:
+                    # Identical position and identical identity: idempotent
+                    # replay, including a different page grouping.
+                    conn.commit()
+                    return False
+                raise ArchiveError(
+                    'frame_conflict',
+                    'position (source=%r, tick=%d) already holds a frame with '
+                    'a different frame id or content' % (source, tick))
+
+            conn.execute(
+                'INSERT INTO archive_frames (source, tick, frame_id, '
+                'overflow, fingerprint, active_rows, retired_rows, blob) '
+                'VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+                (source, tick, frame_id, overflow, fingerprint,
+                 active_rows, retired_rows, frame_blob))
+
+            # Both eligible adjacent boundaries must satisfy the generation
+            # continuity rules.  A boundary is eligible exactly when the two
+            # coordinates are consecutive integers AND the two frame ids are
+            # exactly consecutive; a missing coordinate or a physical frame-id
+            # gap means the interval is simply unknown and imposes no content
+            # chain.
+            if predecessor is not None \
+                    and tick - predecessor[0] == 1 \
+                    and frame_id == predecessor[1] + 1:
+                prev_blob = conn.execute(
+                    'SELECT blob FROM archive_frames WHERE source=? AND tick=?',
+                    (source, predecessor[0])).fetchone()[0]
+                _validate_adjacent_boundary(prev_blob, frame_blob)
+            if successor is not None \
+                    and successor[0] - tick == 1 \
+                    and successor[1] == frame_id + 1:
+                succ_blob = conn.execute(
+                    'SELECT blob FROM archive_frames WHERE source=? AND tick=?',
+                    (source, successor[0])).fetchone()[0]
+                _validate_adjacent_boundary(frame_blob, succ_blob)
+
+            conn.commit()
+            return True
+        except BaseException:
+            # Covers validation failures, ArchiveError/ValueError and even a
+            # user iterator raising: the transaction (including the staged
+            # insert) is rolled back before the exception propagates.
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    # ---------------------------------------------------------------- check
+
+    def _extract_label_rows(self, blob, label_bytes):
+        """Return the requested label's ``(generation, count, retired)`` rows."""
+        return tuple(
+            (generation, count, retired)
+            for generation, row_label, count, retired
+            in iter_archive_records(blob)
+            if row_label == label_bytes)
+
+    def check(self, label, start, end, *, threshold, consecutive):
+        """Judge consecutive sampling intervals for one label.
+
+        Returns ``(status, intervals)`` where ``status`` is one of
+        ``'breach'`` / ``'clear'`` / ``'unknown'`` and ``intervals`` is the
+        tuple of ``(tick, known, missing)`` for ending ticks
+        ``start + 1 .. end``.  All reads happen in one read transaction so a
+        concurrent commit/advance cannot split one query across states.
+        """
+        _check_label(label)
+        _check_positive_int64(start, 'start')
+        _check_positive_int64(end, 'end')
+        if start >= end:
+            raise ValueError('start must be strictly smaller than end')
+        if type(threshold) is not int or isinstance(threshold, bool) \
+                or not 1 <= threshold <= (1 << 127) - 1:
+            raise ValueError(
+                'threshold must be an integer in 1..2**127 - 1')
+        interval_count = end - start
+        if type(consecutive) is not int or isinstance(consecutive, bool) \
+                or not 1 <= consecutive <= interval_count:
+            raise ValueError(
+                'consecutive must be an integer in 1..%d' % interval_count)
+        label_bytes = label.encode('utf-8')
+
+        conn = sqlite3.connect(self.path, timeout=30)
+        try:
+            conn.execute('PRAGMA busy_timeout=30000')
+            conn.execute('BEGIN')
+            latest = conn.execute(
+                'SELECT latest_tick FROM archive_meta WHERE id=1').fetchone()[0]
+            lower = self._window_lower(latest)
+            # Both reasons may apply; expired has priority.
+            if lower is not None and start < lower:
+                raise ArchiveError(
+                    'expired',
+                    'query start %d is below the retained lower bound %d'
+                    % (start, lower))
+            if latest is not None and end > latest:
+                raise ArchiveError(
+                    'future',
+                    'query end %d is beyond the advanced frontier %d'
+                    % (end, latest))
+
+            frame_meta = {
+                (source, tick): frame_id
+                for source, tick, frame_id in conn.execute(
+                    'SELECT source, tick, frame_id FROM archive_frames '
+                    'WHERE tick BETWEEN ? AND ?', (start, end))
+            }
+
+            label_cache = {}
+
+            def label_rows(source, tick):
+                key = (source, tick)
+                rows = label_cache.get(key)
+                if rows is None:
+                    row = conn.execute(
+                        'SELECT blob FROM archive_frames '
+                        'WHERE source=? AND tick=?', key).fetchone()
+                    if row is None:
+                        rows = ()
+                    else:
+                        rows = self._extract_label_rows(row[0], label_bytes)
+                    label_cache[key] = rows
+                return rows
+
+            intervals = []
+            for tick in range(start + 1, end + 1):
+                known = 0
+                missing = []
+                for source in self._sources:
+                    previous_id = frame_meta.get((source, tick - 1))
+                    current_id = frame_meta.get((source, tick))
+                    if previous_id is None or current_id is None \
+                            or current_id != previous_id + 1:
+                        # Both points must exist and the physical frame ids
+                        # must be exactly adjacent for this source to contribute.
+                        missing.append(source)
+                        continue
+
+                    rows_previous = label_rows(source, tick - 1)
+                    rows_current = label_rows(source, tick)
+                    current_by_generation = {
+                        generation: (count, retired)
+                        for generation, count, retired in rows_current}
+                    previous_generations = {
+                        generation for generation, _count, _retired
+                        in rows_previous}
+
+                    # Active generations of the earlier frame contribute the
+                    # later value (active count or retired ending value) minus
+                    # the earlier frozen count; counts never regress for a
+                    # paired boundary.
+                    for generation, previous_count, previous_retired \
+                            in rows_previous:
+                        if not previous_retired:
+                            current_count, _current_retired = \
+                                current_by_generation[generation]
+                            known += current_count - previous_count
+
+                    # Generations newly present in the later frame contribute
+                    # their full value -- including a generation admitted and
+                    # retired inside this same interval.  Generations already
+                    # retired in the earlier frame contribute nothing.
+                    for generation, current_count, _retired in rows_current:
+                        if generation not in previous_generations:
+                            known += current_count
+
+                missing.sort(key=lambda name: name.encode('utf-8'))
+                intervals.append((tick, known, tuple(missing)))
+            conn.rollback()
+        finally:
+            conn.close()
+
+        classifications = []
+        for _tick, known, missing in intervals:
+            if known >= threshold:
+                classifications.append('reach')
+            elif not missing:
+                classifications.append('below')
+            else:
+                classifications.append('unknown')
+
+        breach = False
+        every_window_has_below = True
+        window_count = len(classifications) - consecutive + 1
+        for window_start in range(window_count):
+            window = classifications[window_start:window_start + consecutive]
+            if all(kind == 'reach' for kind in window):
+                breach = True
+            if not any(kind == 'below' for kind in window):
+                every_window_has_below = False
+
+        if breach:
+            status = 'breach'
+        elif every_window_has_below:
+            status = 'clear'
+        else:
+            status = 'unknown'
+        return status, tuple(intervals)

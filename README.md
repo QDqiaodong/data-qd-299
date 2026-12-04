@@ -50,10 +50,12 @@ python3 -B -m unittest -v test_scrape_contract
 python3 -B -m unittest -v test_handoff_contract
 python3 -B -m unittest -v test_overflow_diagnostics
 python3 -B -m unittest -v test_metric_spool  # two-ledger persistent spool
+python3 -B -m unittest -v test_archive       # cross-node frame archive + thresholds
 python3 -B demo.py
 python3 -B scrape_walkthrough.py            # concise live numbers
 python3 -B scrape_walkthrough.py --scale    # also 16,384-label heap/disk probe (~40s)
 python3 -B spool_walkthrough.py            # gap / capacity reject / receipt recovery (Chinese lines)
+python3 -B archive_walkthrough.py          # gap fill / threshold flip / 1 MiB & 512 KiB probes
 ```
 
 ## Minimal scrape collector
@@ -412,6 +414,206 @@ processes can still `observe` the target directly and other producers can
 destination later goes through `handoff_to` to `frozen`/`closed`,
 `drain` reports `source_frozen`/`source_closed` at the next seq while
 receipts for still-unreleased earlier packets remain readable.
+
+## Cross-node continuous-threshold archive: `MetricArchive`
+
+Fault review asks whether a metric label stayed over a threshold for several
+sampling intervals **across nodes**.  Every node owns one `Counter`; the
+collector pages frozen frames with the existing `begin_scrape()` /
+`read_scrape()` / `ack_scrape()` flow, but frames may reach the archive out of
+order (node `edge` may deliver tick 12 while its tick 11 is still missing).
+`MetricArchive(path, *, sources)` stores those complete frames in its own
+local SQLite file and turns the paired generation deltas into
+`check(label, start, end, *, threshold, consecutive)` judgements.
+
+- `sources` is a tuple of **1..8 distinct names**, each **1..32 UTF-8
+  bytes**; one name is the operator-maintained binding to one node
+  `Counter` (the archive never opens the Counter files itself).  Reopening
+  the same file requires the same set; tuple order may differ.  Unrelated
+  archives use different files.
+- Logical coordinates are positive signed-64 integer ticks (adjacent ticks
+  are one sampling interval); frame ids are the `Counter.begin_scrape()` ids
+  and are positive signed-64 integers too.  Booleans are rejected wherever
+  an integer coordinate/id/limit is expected.
+- `archive.advance(latest_tick)` commits the retention frontier; the usable
+  window is `[max(1, latest_tick - 63), latest_tick]` (64 coordinates).
+  Repeating the same tick is idempotent; moving backwards raises
+  `ValueError`.  Advancing deletes frames below the lower bound (and records
+  the per-source evicted frame-id high-water mark); evicted coordinates can
+  never be read back or refilled from old frames, including after reopen.
+  Before the first `advance` every delivered coordinate is retained.
+- `archive.ingest(source, tick, frame_id, overflow, pages)` imports one
+  complete frozen frame.  `pages` is a one-shot iterable of the exact
+  `(rows, next_after)` pages from `read_scrape()` (page size at most 64;
+  rows `(generation, label, count, state)`, generations positive and strictly
+  increasing across pages; at most 16,384 `active` and 64 `retired` rows;
+  labels/counts follow the Counter frame constraints, counts may be 0).
+  A non-final page must be non-empty with `next_after` equal to its last row
+  generation; the final page has cursor `None`; only an empty frame may end
+  with a single empty `((), None)` page; any page after the final page is a
+  `ValueError`.  A stream that ends after a non-final page raises
+  `ArchiveError('incomplete_frame')`; malformed parameters/page structure
+  raise `ValueError`; exceptions from the pages iterator propagate unchanged.
+  The whole import is one transaction: a failure, truncation or process exit
+  before commit leaves only previously committed evidence.
+- Range errors are raised **before** the pages iterator is consumed:
+  `ArchiveError('expired')` for `tick < lower bound`,
+  `ArchiveError('future')` for `tick > latest`.  At the same
+  `(source, tick)`, an identical `(frame_id, overflow, all rows)` frame
+  (canonical SHA-256 fingerprint independent of page boundaries) replays as
+  `False`; a different id/content or a coordinate/id ordering contradiction
+  raises `ArchiveError('frame_conflict')`.  When adjacent coordinates carry
+  exactly consecutive frame ids, the generation chain is checked both ways
+  for a late fill: every earlier active generation must match the same
+  label's later active value or retired ending value with no count
+  regression, and an earlier retired generation must not reappear.  A
+  physical frame-id gap skips the content chain and simply makes the
+  interval lack evidence.
+- `check` returns `(status, intervals)` with
+  `intervals = ((tick, known, missing), ...)` for ending ticks
+  `start+1 .. end`.  A source contributes a known delta to an interval only
+  when **both** endpoint frames exist **and** the later frame id is exactly
+  the earlier id plus one.  For the queried label: each earlier active
+  generation contributes `later_value - earlier_value` (its later value is
+  the active count or the retired ending count); a generation newly present
+  in the later frame contributes its full count (including a generation
+  admitted and retired inside the interval); generations already retired in
+  the earlier frame contribute nothing.  A paired source with no label
+  change contributes the exact `0`; `known` is an arbitrary-precision Python
+  integer sum and may exceed one count ceiling (and the signed-64 sum of the
+  shared `overflow`, which cannot be attributed to a label, is never used).
+  `missing` is the tuple of unpaired source names sorted by UTF-8 byte order.
+  An interval with `known >= threshold` is **proven reached** even when
+  `missing` is non-empty; an interval with `missing == ()` and
+  `known < threshold` is **proven below**; all other intervals are
+  evidence-insufficient.  `status` is `breach` if any window of
+  `consecutive` intervals is all proven reached; otherwise `clear` if every
+  such window contains a proven-below interval; else `unknown`.  All reads of
+  one query run in a single SQLite read transaction, so a concurrent commit
+  or advance cannot split a query across states.
+
+The archive stores each frame's canonical record stream as one
+zlib-compressed blob (labels are deduplicated only by compression, not by
+row copy); ingestion pages are streamed into the compressor and the
+chain/query scans parse blobs through a bounded chunked decompressor, so the
+4,096-row × 128-byte-label resource probe in `test_archive.py` measures
+≈ 856 KiB cumulative directory growth after the two-frame warm-up (budget
+1 MiB) and ≈ 342 KiB / 97 KiB tracemalloc peak-net for the late-frame ingest
+and the post-fill query (budget 512 KiB each) on CPython 3.11 / SQLite 3.40.
+
+### Runnable example: page a frame, fill the gap, handle rejection
+
+```python
+import tempfile
+from pathlib import Path
+
+from cardinality import ArchiveError, Counter, MetricArchive
+
+with tempfile.TemporaryDirectory() as tmp:
+    tmp = Path(tmp)
+    edge = Counter(tmp / "edge.db", 2)
+    worker = Counter(tmp / "worker.db", 1)
+    archive = MetricArchive(tmp / "archive.db", sources=("edge", "worker"))
+
+    def collect(counter):
+        """Freeze one frame, drain its pages, confirm it; keep the pages."""
+        frame_id, overflow = counter.begin_scrape()
+        pages, cursor = [], None
+        while True:
+            rows, next_after = counter.read_scrape(
+                frame_id, after=cursor, limit=64)
+            pages.append((rows, next_after))
+            if next_after is None:
+                break
+            cursor = next_after
+        counter.ack_scrape(frame_id)
+        return frame_id, overflow, pages
+
+    # edge ticks 10..13: api 5 -> 8 -> rotate out/in under a new gen 7 -> 8.
+    edge.observe("front", 2)
+    edge.observe("api", 5)
+    e10 = collect(edge)
+    edge.observe("api", 3)
+    edge.rotate("api", "worker")
+    edge.observe("worker", 4)
+    edge.rotate("worker", "api")
+    edge.observe("api", 7)
+    e11 = collect(edge)
+    edge.observe("api", 1)
+    e12 = collect(edge)
+    e13 = collect(edge)
+
+    # worker api at 10..13 is 1, 5, 14, 14; its tick-11 frame is withheld.
+    worker.observe("api", 1)
+    w10 = collect(worker)
+    worker.observe("api", 4)
+    w11 = collect(worker)
+    worker.observe("api", 9)
+    w12 = collect(worker)
+    w13 = collect(worker)
+
+    def submit(source, tick, frame):
+        frame_id, overflow, pages = frame
+        return archive.ingest(source, tick, frame_id, overflow, iter(pages))
+
+    for tick, frame in ((10, e10), (11, e11), (12, e12), (13, e13)):
+        submit("edge", tick, frame)
+    for tick, frame in ((10, w10), (12, w12), (13, w13)):
+        submit("worker", tick, frame)
+
+    status, intervals = archive.check("api", 10, 12, threshold=10,
+                                      consecutive=2)
+    print(status, intervals)
+    # unknown ((11, 10, ('worker',)), (12, 1, ('worker',)))
+
+    # A feed that ends on a non-final page is rejected atomically.
+    w11_rows = [row for page_rows, _ in w11[2] for row in page_rows]
+
+    def truncated_pages():
+        yield ((w11_rows[0],), w11_rows[0][0])
+
+    try:
+        archive.ingest("worker", 11, w11[0], w11[1], truncated_pages())
+    except ArchiveError as exc:
+        print("rejected:", exc.reason)
+    # rejected: incomplete_frame
+
+    # Re-send the gap frame complete, regrouped into different pages.
+    def repage(rows, size=2):
+        pages = []
+        for i in range(0, len(rows), size):
+            chunk = tuple(rows[i:i + size])
+            pages.append((chunk, None if i + size >= len(rows)
+                          else chunk[-1][0]))
+        return pages
+
+    print("fill:", archive.ingest("worker", 11, w11[0], w11[1],
+                                   iter(repage(w11_rows))))
+    # fill: True
+    print("replay:", archive.ingest("worker", 11, w11[0], w11[1],
+                                    iter(w11[2])))
+    # replay: False
+
+    status, intervals = archive.check("api", 10, 12, threshold=10,
+                                     consecutive=2)
+    print(status, intervals)
+    # breach ((11, 14, ()), (12, 10, ()))
+    print("threshold 11:",
+          archive.check("api", 10, 12, threshold=11, consecutive=2)[0])
+    # threshold 11: clear
+
+    archive.advance(74)  # window [11, 74]; coordinate 10 is evicted
+    try:
+        archive.check("api", 10, 12, threshold=10, consecutive=2)
+    except ArchiveError as exc:
+        print("after advance:", exc.reason)
+    # after advance: expired
+```
+
+`python3 -B archive_walkthrough.py` runs the same story with real return
+values plus the resource probe; `python3 -B -m unittest -v test_archive`
+covers the cross-process kill/recovery, conflict fixtures, validation and the
+disk/heap budgets.
 
 ## Short-term overflow diagnostics and targeted capture
 
