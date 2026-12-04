@@ -51,11 +51,13 @@ python3 -B -m unittest -v test_handoff_contract
 python3 -B -m unittest -v test_overflow_diagnostics
 python3 -B -m unittest -v test_metric_spool  # two-ledger persistent spool
 python3 -B -m unittest -v test_archive       # cross-node frame archive + thresholds
+python3 -B -m unittest -v test_routed_move  # two-shard namespace migration
 python3 -B demo.py
 python3 -B scrape_walkthrough.py            # concise live numbers
 python3 -B scrape_walkthrough.py --scale    # also 16,384-label heap/disk probe (~40s)
 python3 -B spool_walkthrough.py            # gap / capacity reject / receipt recovery (Chinese lines)
 python3 -B archive_walkthrough.py          # gap fill / threshold flip / 1 MiB & 512 KiB probes
+python3 -B move_walkthrough.py             # namespace move: kill/resume, preview, switch & cancel branches
 ```
 
 ## Minimal scrape collector
@@ -415,6 +417,213 @@ destination later goes through `handoff_to` to `frozen`/`closed`,
 `drain` reports `source_frozen`/`source_closed` at the next seq while
 receipts for still-unreleased earlier packets remain readable.
 
+## Migrating a namespace between two shards: `RoutedCounter`
+
+A `RoutedCounter(path, *, shards, routes)` fronts exactly two already-open
+`Counter` ledgers (two distinct shard names of 1..32 UTF-8 bytes, both quotas
+`0..16384`) with one small routing SQLite file of its own — three independent
+ordinary files on the same reliable local filesystem, all using SQLite's
+default DELETE journal.  `routes` is the initial map of 1..8 managed
+namespaces (1..16 lowercase ASCII letters/digits/`_`/`-`, first char a
+letter) to shard names.  A managed label is `namespace/nonempty-suffix`; only
+the first `/` identifies the namespace, while the whole label and increment
+keep the original `observe` validation (≤128 UTF-8 bytes, strict positive
+int64 increment; booleans rejected).
+
+```python
+from cardinality import Counter, RoutedCounter, MoveError
+
+west = Counter("west.db", limit=4)
+east = Counter("east.db", limit=3)
+router = RoutedCounter(
+    "router.db",
+    shards={"west": west, "east": east},
+    routes={"api": "west", "node": "west", "ops": "east"},
+)
+router.owner("api")          # 'west' — the currently published shard
+router.observe("api/a", 5)   # -> ('west', 1)  (published shard, real generation;
+                             #     the second item is None for shared overflow)
+```
+
+On first registration both ledgers are opened with a write transaction (so
+writability is proved) and every **active** label must already be a managed
+label whose initial route points at that shard; anything else is
+`ValueError`.  The routing file, route map and each ledger's immutable
+`db_identity` binding are persisted.  Reopening the same routing file with the
+same two ledgers and initial configuration (dict order may differ) verifies
+the identities and keeps using the **committed** routes — it never
+reinitializes: binding a shard name to a different ledger file raises
+`MoveError('shard_conflict')`, and a ledger already bound to another routing
+set raises the same reason.
+
+### Move lifecycle and crash continuation
+
+```python
+move_id = router.begin_move("api", "east")   # positive int64 id; -> 1
+router.move_status()                         # (1, 'preparing', 0, 2)
+
+# Prepare up to `limit` (1..32, bool rejected) not-yet-prepared labels,
+# in UTF-8 byte order of the fixed batch (all active api/* labels captured
+# at begin, with their original generations; at most 256).
+router.step_move(move_id, limit=1)           # -> (1, 'preparing', 1, 2)
+
+# The target ledger alone can serve the prepared item's (source generation,
+# latest cumulative count); no source file, router file or process is needed.
+east.preview_move(move_id, "api/a")          # -> (1, 5); updates with observes
+
+router.finish_move(move_id)                  # only at ready == total
+router.owner("api")                          # 'east'
+```
+
+Every `step_move` is one complete committed result and returns the fresh
+`move_status()` tuple `(move_id, phase, ready, total)`; a process killed after
+a step simply reopens the `RoutedCounter` with the same three files and calls
+`step_move` again — prepared labels are neither lost nor reordered (the
+fork/SIGKILL sequence is exercised in `test_routed_move.py` and printed by
+`move_walkthrough.py`).  `begin_move` refuses the current shard or a bad
+parameter with `ValueError`, a second concurrent move or a scrape opening
+while a move is in flight with `MoveError('move_in_progress')`, a batch over
+256 with `MoveError('too_many_members')`, and a destination that cannot
+reserve the whole batch at once with `MoveError('no_capacity')`; a rejected
+`begin_move` changes nothing.
+
+While a move is open the whole namespace is still served by its source under
+the published route and original generations.  Slot rules are enforced
+atomically in the ledgers:
+
+- selected batch labels stay active on the source and therefore keep occupying
+  source slots; new labels of the moving namespace that were **not** in the
+  fixed batch can only write the source `overflow`;
+- the destination holds a reservation for the **whole batch size** (prepared
+  and not-yet-prepared items count) in its own database, so new labels of the
+  destination's existing namespaces spill to its `overflow` until the move
+  ends; existing labels always accumulate;
+- observations that actually reach `overflow` feed that shard's open
+  diagnostic window exactly as before; a count-ceiling `OverflowError` rolls
+  back the observation with no change to counts, previews, generations or
+  diagnostic weights.
+
+Previews are read-model rows in the **destination** ledger: each successful
+`router.observe` on a prepared source label refreshes its stored count after
+the source commit, so the preview never stays at the preparation-time value
+and a rejected observation never reaches it.  `Counter.preview_move(move_id,
+label)` returns `None` for an unprepared, revoked or finished item.
+
+`finish_move` requires every item prepared and cancellation not started
+(`MoveError('not_ready')` otherwise).  The cut is a crash-resumable saga
+ordered source-capture/delete (+ one skipped source frame id) → destination
+insert under **fresh destination generations** carrying the full cumulative
+counts (+ one skipped destination frame id, reservation and previews removed)
+→ one router transaction publishing the route and dropping the move metadata;
+durable cut markers make a retried `finish_move` idempotent (no duplicate
+generations or counts).  No retirement detail is generated and the same count
+is never recorded in both ledgers: conservation is exact
+(`west.total + east.total` is unchanged across the cut).  If the destination
+lacks enough generations or either shard lacks frame ids for the skip
+breakpoint plus the next frame, the call raises
+`MoveError('sequence_exhausted')` before mutating anything and the move stays
+in flight and cancellable.  Each shard's next real frame then has an id two
+above the pre-move frame, so `MetricArchive` sees a physical frame-id gap and
+treats the cross-boundary pair as evidence-insufficient (the walkthrough
+prints `unknown ((2, 0, ('east', 'west')),)`).  Frames already open before
+the move keep being read and acked through their own `Counter` handles;
+`router.begin_scrape(shard)` is gated with `move_in_progress` while any move
+is active.
+
+### Cancelling
+
+```python
+router.cancel_move(move_id)          # -> (1, 'cancelling', 1, 2); idempotent
+router.observe("api/a", 1)           # still ('west', 1); count 12 -> 13
+router.step_move(move_id)            # undo prepared items in REVERSE prep
+                                     # order, up to `limit` per call
+router.step_move(move_id)            # final step -> None: previews cleared,
+                                     # destination reservation released,
+                                     # move metadata removed
+router.move_status()                 # None
+```
+
+Cancellation keeps the original route, original generations and every count
+accumulated during the move; it leaves no frame-id breakpoint (old and new
+west frames pair consecutively, so the archive attributes the real delta —
+the acceptance numbers are api/a 5 → 13 across the pair, known `8`).  Only
+after the final cancel step releases the destination hold can the previously
+blocked target label take a slot, starting from its **new** increment while
+the earlier spilled amount remains in that ledger's `overflow`.  After either
+terminal path the router keeps only the current routes and the monotonic id
+metadata; no per-move copies remain.  `step_move`/`finish_move`/`cancel_move`
+on any legal id that is no longer the current move raise
+`MoveError('unknown_move')`.
+
+### Minimal runnable example: continue after a process exit
+
+```python
+# move_resume_example.py — Python 3.9+, standard library + cardinality.py
+import tempfile
+from pathlib import Path
+
+from cardinality import Counter, RoutedCounter
+
+with tempfile.TemporaryDirectory() as tmp:
+    d = Path(tmp)
+    west_p, east_p, router_p = d / "west.db", d / "east.db", d / "router.db"
+
+    west = Counter(west_p, limit=4)
+    west.observe("api/a", 5)
+    west.observe("api/b", 2)
+    east = Counter(east_p, limit=3)
+    east.observe("ops/used", 11)
+
+    routes = {"api": "west", "ops": "east"}
+    router = RoutedCounter(router_p,
+                           shards={"west": west, "east": east},
+                           routes=routes)
+    move_id = router.begin_move("api", "east")
+    print("begin:", move_id, router.move_status())      # begin: 1 (1,'preparing',0,2)
+
+    # This process prepares only the first item and then exits (or is killed).
+    # Every step is its own committed transaction; nothing is held in memory.
+    print("step1:", router.step_move(move_id, limit=1))  # (1,'preparing',1,2)
+    del router, west, east  # process boundary: drop all handles
+
+    # ---- A new process reopens the SAME three files and initial config ----
+    west2 = Counter(west_p, limit=4)
+    east2 = Counter(east_p, limit=3)
+    router2 = RoutedCounter(router_p,
+                             shards={"east": east2, "west": west2},  # order may differ
+                             routes=routes)
+    print("resume:", router2.move_status())             # (1,'preparing',1,2)
+    print("preview without west/router:",
+          east2.preview_move(move_id, "api/a"))         # (1, 5)
+    print("step rest:", router2.step_move(move_id))      # (1,'preparing',2,2)
+    print("finish:", router2.finish_move(move_id))      # 'east'
+    print("owner api:", router2.owner("api"))            # east
+    print("west:", Counter(west_p, 4).snapshot())
+    print("east:", Counter(east_p, 3).snapshot())
+
+    # Cancel alternative (instead of finish): cancel_move(move_id);
+    # repeatedly step_move until it returns None; then the destination hold is
+    # released and a target-new label slots from its own new increment:
+    #   router2.cancel_move(move_id)
+    #   while router2.step_move(move_id) is not None: pass
+    #   router2.observe("ops/new", 3)   # -> ('east', <fresh generation>)
+```
+
+The real fork + SIGKILL version of this resume (with the source and router
+files physically hidden for the preview check and both switch/cancel
+branches plus the archive continuity numbers) is
+`python3 -B move_walkthrough.py`.
+
+`python3 -B move_walkthrough.py` runs the full two-branch acceptance with real
+fork-kill recovery and prints every headline value (independent preview
+`(1, 12)` with the source/router files renamed away; reservation-blocked
+`ops/new=13 → east overflow`; switch totals `24 + 40 = 64`, retired `3`
+stays west, archive gap; cancel west `api/a=13` under gen 1, `ops/new=3`
+slotted with `13` still overflow, archive delta `8`; and the one-empty-slot
+`no_capacity` fixture).  `python3 -B -m unittest -v test_routed_move` covers
+validation, identity conflicts, the fork/SIGKILL resume, ordering, both
+branches, sequence exhaustion, cut-marker resume and concurrency.
+
 ## Cross-node continuous-threshold archive: `MetricArchive`
 
 Fault review asks whether a metric label stayed over a threshold for several
@@ -734,3 +943,21 @@ after reopen.  Measured on the development machine (CPython 3.11, SQLite
   the sustained 192-packet phase is 0 bytes** (budget 128 KiB), and the spool
   packet/receipt tables and target marker tables end empty with
   `released=applied=208` on both ledgers.
+- `test_routed_move.py` (18 tests) mirrors the routed-namespace acceptance:
+  a fork child prepares `api/a` with `limit=1` and is SIGKILLed after the
+  durable step, the reopened router shows exactly one prepared item, the
+  target-only preview returns `(source gen 1, 12)` while the source and
+  router files are renamed away, a `MAX_COUNT` increment rolls back with no
+  preview/count change, the batch reservation sends `ops/new=13` to east
+  overflow and the unselected `api/new=6` to west overflow, the frozen frames
+  deliver `node/old=3` as retired and the two windows weight exactly 10/13;
+  the switch branch lands `api/a=12`/`api/b=2` on east under fresh
+  generations (2/3), keeps retired 3 on west, conserves `24+40=64`, skips
+  frame ids 1→3 on both ledgers so `MetricArchive` reports
+  `((2, 0, ('east', 'west')),)` unknown; the cancel branch keeps west
+  `api/a=13` on generation 1, clears the preview, releases the hold so
+  `ops/new=3` slots under east generation 2 with the old 13 still in
+  overflow, and the consecutive west frame pair gives archive known delta
+  8 (`breach` at threshold 8, `clear` at 9).  `move_walkthrough.py` prints
+  the same values from the public entries and self-asserts them; the full
+  suite is 91 tests green.

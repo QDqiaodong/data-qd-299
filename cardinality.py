@@ -34,6 +34,7 @@
 import hashlib
 import json
 import os
+import re
 import sqlite3
 import struct
 import uuid
@@ -68,6 +69,56 @@ ARCHIVE_MAX_ACTIVE_ROWS = 16384
 ARCHIVE_MAX_RETIRED_ROWS = 64
 ARCHIVE_PAGE_MAX_ROWS = MAX_PAGE_SIZE
 ARCHIVE_CANONICAL_MAGIC = b'MA1'
+
+# Routed namespace migration (RoutedCounter).
+ROUTER_SHARD_COUNT = 2
+ROUTER_SHARD_NAME_MAX_BYTES = 32
+ROUTER_ROUTES_MIN = 1
+ROUTER_ROUTES_MAX = 8
+NAMESPACE_MIN_CHARS = 1
+NAMESPACE_MAX_CHARS = 16
+NAMESPACE_RE = re.compile(r'^[a-z][a-z0-9_-]{0,15}\Z')
+MANAGED_LABEL_SEP = '/'
+MOVE_MAX_MEMBERS = 256
+MOVE_STEP_LIMIT_MIN = 1
+MOVE_STEP_LIMIT_MAX = 32
+MOVE_PHASE_PREPARING = 'preparing'
+MOVE_PHASE_CANCELLING = 'cancelling'
+
+
+def _check_namespace(name):
+    """Validate a managed namespace name (1..16 strict grammar chars)."""
+    if not isinstance(name, str) or not NAMESPACE_RE.match(name):
+        raise ValueError(
+            'namespace must be 1..16 lowercase ASCII letters, digits, '
+            "underscore or hyphen, starting with a letter: %r" % (name,))
+    return name
+
+
+def _check_shard_name(name):
+    if not isinstance(name, str) or not name:
+        raise ValueError('shard name must be a nonempty UTF-8 string')
+    if len(name.encode('utf-8')) > ROUTER_SHARD_NAME_MAX_BYTES:
+        raise ValueError('shard name must be at most %d UTF-8 bytes'
+                         % ROUTER_SHARD_NAME_MAX_BYTES)
+    return name
+
+
+def _split_managed_label(label):
+    """Split ``namespace/suffix`` at the first slash and validate both parts.
+
+    The whole label still passes the original Counter label rule
+    (nonempty, at most 128 UTF-8 bytes); only the prefix must satisfy the
+    strict namespace grammar and the suffix must be nonempty.
+    """
+    _check_label(label)
+    slash = label.find(MANAGED_LABEL_SEP)
+    if slash <= 0 or slash == len(label) - 1:
+        raise ValueError(
+            'managed label must be "namespace/nonempty-suffix": %r' % (label,))
+    namespace = label[:slash]
+    _check_namespace(namespace)
+    return namespace, label[slash + 1:]
 
 
 def _strict_int(value):
@@ -150,6 +201,33 @@ class ArchiveError(Exception):
       'expired'          - the coordinate lies before the committed retention
                            window
       'future'           - the coordinate lies beyond the last advanced tick
+    """
+
+    def __init__(self, reason, message=None):
+        self.reason = reason
+        super().__init__(message or reason)
+
+
+class MoveError(Exception):
+    """A routed-namespace migration protocol violation.
+
+    ``reason`` is one of:
+      'shard_conflict'      - a shard name is bound to a different persistent
+                              ledger identity (a same-named ledger was
+                              replaced), or a ledger already joins another
+                              routing set
+      'move_in_progress'     - a move is active (begin_move/begin_scrape are
+                              paused while one routing move is in flight)
+      'too_many_members'     - the namespace has more than 256 active labels
+                              at move start
+      'no_capacity'          - the destination cannot reserve the whole batch
+                              of slots in one step
+      'not_ready'            - finish_move was called before every selected
+                              label was prepared (or after cancellation)
+      'sequence_exhausted'   - the destination has no enough generations or a
+                              shard lacks frame ids for the skip breakpoint
+                              plus the next frame
+      'unknown_move'         - the move id is not the router's current move
     """
 
     def __init__(self, reason, message=None):
@@ -350,6 +428,44 @@ class Counter:
                        'label TEXT NOT NULL, '
                        'payload BLOB NOT NULL)')
 
+            # Routed namespace migration tables.  They stay empty for a
+            # Counter that never joins a RoutedCounter; the counting core is
+            # then byte-for-byte the original behavior.
+            #
+            # move_previews: one row per prepared batch member ON THE
+            # DESTINATION ledger.  Its existence is the target-side "prepared"
+            # fact and Counter.preview_move reads this table using only this
+            # database; ``count`` is refreshed by router observations that
+            # hit the still-source label so the preview tracks committed
+            # values.  Source generation is the generation fixed at
+            # begin_move and never borrowed by the destination cut.
+            db.execute('CREATE TABLE IF NOT EXISTS move_previews ('
+                       'move_id INTEGER NOT NULL, '
+                       'label TEXT NOT NULL, '
+                       'source_generation INTEGER NOT NULL, '
+                       'count INTEGER NOT NULL, '
+                       'PRIMARY KEY (move_id, label)) WITHOUT ROWID')
+            # Whole-batch slot reservations held on the destination while a
+            # move is in flight.  reserved_slots is the full batch size
+            # (prepared and not-yet-prepared members count); the counting
+            # core subtracts the sum from the quota when admitting NEW labels.
+            db.execute('CREATE TABLE IF NOT EXISTS move_slot_holds ('
+                       'hold_id INTEGER PRIMARY KEY, '
+                       'reserved_slots INTEGER NOT NULL)')
+            # Idempotent cut markers for a crash-resumable finish_move saga.
+            # The source marker payload carries the captured member counts so
+            # a retry can transfer them even after the source rows are gone.
+            db.execute('CREATE TABLE IF NOT EXISTS router_move_cuts ('
+                       'move_id INTEGER PRIMARY KEY, '
+                       'stage TEXT NOT NULL, '
+                       'payload TEXT)')
+            # Exclusivity binding of this ledger to exactly one RoutedCounter
+            # router identity (mirrors MetricSpool's target marker).
+            db.execute('CREATE TABLE IF NOT EXISTS router_bindings ('
+                       'router_id TEXT PRIMARY KEY, '
+                       'router_path TEXT NOT NULL, '
+                       'shard_name TEXT NOT NULL) WITHOUT ROWID')
+
     @contextmanager
     def _db(self, *, write=False):
         # timeout gives concurrent processes a short busy-retry window; every
@@ -454,19 +570,36 @@ class Counter:
         db.execute('UPDATE diag_windows SET error=? WHERE window_id=?',
                    (str(error), window_id))
 
-    def _observe_in_tx(self, db, label, increment):
+    def _observe_in_tx(self, db, label, increment, *, force_overflow=False):
         """Counting core running inside an already-open write transaction.
 
         Returns the admitted label on the active-series path and None when the
         observation wrote the shared overflow.  The overflow path is the only
         place that feeds an open diagnostic window.
+
+        ``force_overflow`` is used by the router for labels inside a moving
+        namespace that were not selected into the fixed batch: they must never
+        take a source slot while the move is open, even if the quota has free
+        slots.  Reservation holds (destination-side whole-batch holds) shrink
+        the slot budget for ordinary new-label admission atomically here.
         """
+        if force_overflow:
+            overflow = db.execute('SELECT overflow FROM policy').fetchone()[0]
+            db.execute('UPDATE policy SET overflow=? WHERE id=1',
+                       (self._add(overflow, increment),))
+            self._record_overflow_window(db, label, increment)
+            return None
+
         row = db.execute('SELECT count FROM counters WHERE label=?', (label,)).fetchone()
         if row is not None:
             db.execute('UPDATE counters SET count=? WHERE label=?',
                        (self._add(row[0], increment), label))
             return label
-        if db.execute('SELECT COUNT(*) FROM counters').fetchone()[0] < self.limit:
+        active_count = db.execute('SELECT COUNT(*) FROM counters').fetchone()[0]
+        held_slots = db.execute(
+            'SELECT COALESCE(SUM(reserved_slots), 0) FROM move_slot_holds'
+        ).fetchone()[0]
+        if active_count < self.limit - held_slots:
             generation = self._next_sequence(db, 'gen_seq')
             db.execute('INSERT INTO counters (label, count, generation) VALUES (?, ?, ?)',
                        (label, increment, generation))
@@ -476,6 +609,26 @@ class Counter:
                    (self._add(overflow, increment),))
         self._record_overflow_window(db, label, increment)
         return None
+
+    def preview_move(self, move_id, label):
+        """Return ``(source_generation, latest_count)`` for a prepared move item.
+
+        Reads only this ledger's ``move_previews`` table, so a standalone
+        target Counter can serve the preview without the source ledger, the
+        router database or the originating process being online.  Returns
+        None when the item was never prepared, was revoked during cancel, or
+        the move has already finished (the label then lives as a real active
+        series on this ledger under its own new generation).
+        """
+        _check_positive_int64(move_id, 'move_id')
+        _check_label(label)
+        with self._db() as db:
+            row = db.execute(
+                'SELECT source_generation, count FROM move_previews '
+                'WHERE move_id=? AND label=?', (move_id, label)).fetchone()
+        if row is None:
+            return None
+        return row[0], row[1]
 
     def observe(self, label, increment=1):
         """Attribute an increment to an active series, else to shared overflow.
@@ -2556,3 +2709,792 @@ class MetricArchive:
         else:
             status = 'unknown'
         return status, tuple(intervals)
+
+
+# ===========================================================================
+# Two-shard routed namespace migration (RoutedCounter).
+# ===========================================================================
+#
+# A RoutedCounter owns one small routing SQLite file and binds exactly two
+# already-open Counter ledgers (shard names 1..32 UTF-8 bytes).  The routing
+# database is the authoritative plane: the committed namespace->shard routes,
+# the single in-flight move and its fixed member batch all live there.  The
+# shard ledgers additionally carry the target-side preview rows, the whole-batch
+# slot reservation and the idempotent cut markers, so a target preview can be
+# served from the target file alone and a finish/cancel saga survives process
+# exits and retries.
+#
+# Serialization: every mutating router call and every router.observe takes a
+# short BEGIN IMMEDIATE transaction on the routing file for its whole
+# decision (shard writes are separate short transactions, always acquired in
+# router-first lock order).  A finish therefore cannot interleave an
+# observation between its source cut and its route publish; a killed process
+# releases every SQLite lock and the persisted markers let the same call resume.
+
+class RoutedCounter:
+    """Route ``namespace/suffix`` labels across two named Counter shards.
+
+    Construction validates the parameters and, on first registration, that
+    every existing active label on both ledgers already belongs to a managed
+    namespace whose initial route points at that shard.  Reopening the same
+    routing file with the same two ledgers and initial configuration (dict
+    order may differ) reconciles the persistent identity bindings and keeps
+    using the committed routes -- it never reinitializes.
+    """
+
+    def __init__(self, path, *, shards, routes):
+        if not isinstance(path, (str, os.PathLike)):
+            raise ValueError('path must be a filesystem path')
+        self.path = os.path.realpath(os.fspath(path))
+
+        if not isinstance(shards, dict) or len(shards) != ROUTER_SHARD_COUNT:
+            raise ValueError('shards must be a dict with exactly two named '
+                             'Counter instances')
+        shard_items = []
+        seen_files = set()
+        for name, counter in shards.items():
+            _check_shard_name(name)
+            if not isinstance(counter, Counter):
+                raise ValueError('shard %r must be an open Counter' % name)
+            if not _strict_int(counter.limit) or \
+                    not 0 <= counter.limit <= HANDOFF_LIMIT_MAX:
+                raise ValueError('shard %r quota must be an integer in '
+                                 '0..%d' % (name, HANDOFF_LIMIT_MAX))
+            real_path = os.path.realpath(counter.path)
+            if real_path == self.path:
+                raise ValueError('the routing database must be a different '
+                                 'ordinary file from both shard ledgers')
+            if real_path in seen_files:
+                raise ValueError('the two shards must be distinct database files')
+            seen_files.add(real_path)
+            shard_items.append((name, counter, real_path))
+
+        if isinstance(routes, (str, bytes)) or \
+                not isinstance(routes, dict) or \
+                not ROUTER_ROUTES_MIN <= len(routes) <= ROUTER_ROUTES_MAX:
+            raise ValueError('routes must be a dict with 1..%d namespaces'
+                             % ROUTER_ROUTES_MAX)
+        shard_names = {name for name, _counter, _path in shard_items}
+        initial_routes = {}
+        for namespace, owner in routes.items():
+            _check_namespace(namespace)
+            if not isinstance(owner, str) or owner not in shard_names:
+                raise ValueError(
+                    'route for namespace %r must name one of the shards %s'
+                    % (namespace, sorted(shard_names)))
+            initial_routes[namespace] = owner
+
+        self._shard_items = tuple(shard_items)
+        self.shards = {name: counter for name, counter, _path in shard_items}
+        self._shard_paths = {name: real_path
+                             for name, _counter, real_path in shard_items}
+        self._initial_routes = dict(initial_routes)
+        self.router_identity = None
+
+        with self._rdb(write=True) as rdb:
+            self._create_schema(rdb)
+            config = rdb.execute(
+                'SELECT router_identity FROM router_config WHERE id=1'
+            ).fetchone()
+            if config is None:
+                self.router_identity = uuid.uuid4().hex
+                # Validate the existing ledgers against the INITIAL assignment
+                # before the routing configuration is committed.  The shard
+                # write transaction also proves both ledgers are writable.
+                self._validate_initial_conformance()
+                rdb.execute(
+                    'INSERT INTO router_config (id, router_identity) '
+                    'VALUES (1, ?)', (self.router_identity,))
+                for namespace, owner in self._initial_routes.items():
+                    rdb.execute(
+                        'INSERT INTO router_routes (namespace, shard_name) '
+                        'VALUES (?, ?)', (namespace, owner))
+                for name, counter, real_path in self._shard_items:
+                    identity = self._read_ledger_identity(counter)
+                    rdb.execute(
+                        'INSERT INTO router_shards '
+                        '(name, target_identity, target_path, shard_limit) '
+                        'VALUES (?, ?, ?, ?)',
+                        (name, identity, real_path, counter.limit))
+            else:
+                self.router_identity = config[0]
+                self._reopen_reconcile(rdb)
+
+        # Bind (or re-assert) the exclusivity marker in each ledger.  The
+        # conflict check and insert run inside the ledger's own write
+        # transaction, so concurrent routers serialize on the shard lock.
+        self._bind_shards()
+        # Drop shard-side rows belonging to moves the router no longer knows
+        # about (crashed terminal cleanup); keep every current move's preview
+        # and reservation intact for resume.
+        self._reconcile_orphan_shard_rows()
+
+    @contextmanager
+    def _rdb(self, *, write=False):
+        with closing(sqlite3.connect(self.path, timeout=30)) as conn, conn:
+            conn.execute('PRAGMA busy_timeout=30000')
+            conn.execute('BEGIN IMMEDIATE' if write else 'BEGIN')
+            yield conn
+
+    @staticmethod
+    def _create_schema(rdb):
+        rdb.execute('CREATE TABLE IF NOT EXISTS router_config ('
+                    'id INTEGER PRIMARY KEY CHECK(id=1), '
+                    'router_identity TEXT NOT NULL)')
+        rdb.execute('CREATE TABLE IF NOT EXISTS router_meta ('
+                    'key TEXT PRIMARY KEY, value INTEGER NOT NULL) WITHOUT ROWID')
+        rdb.execute('CREATE TABLE IF NOT EXISTS router_routes ('
+                    'namespace TEXT PRIMARY KEY, '
+                    'shard_name TEXT NOT NULL) WITHOUT ROWID')
+        rdb.execute('CREATE TABLE IF NOT EXISTS router_shards ('
+                    'name TEXT PRIMARY KEY, '
+                    'target_identity TEXT NOT NULL, '
+                    'target_path TEXT NOT NULL, '
+                    'shard_limit INTEGER NOT NULL) WITHOUT ROWID')
+        rdb.execute('CREATE TABLE IF NOT EXISTS router_moves ('
+                    'move_id INTEGER PRIMARY KEY, '
+                    'namespace TEXT NOT NULL, '
+                    'source TEXT NOT NULL, '
+                    'destination TEXT NOT NULL, '
+                    "phase TEXT NOT NULL CHECK(phase IN "
+                    "('preparing', 'cancelling')), "
+                    'total INTEGER NOT NULL)')
+        rdb.execute('CREATE TABLE IF NOT EXISTS router_move_members ('
+                    'move_id INTEGER NOT NULL, '
+                    'label TEXT NOT NULL, '
+                    'ord INTEGER NOT NULL, '
+                    'source_generation INTEGER NOT NULL, '
+                    'source_identity TEXT NOT NULL, '
+                    'prepared INTEGER NOT NULL DEFAULT 0, '
+                    'PRIMARY KEY (move_id, label)) WITHOUT ROWID')
+        rdb.execute("INSERT OR IGNORE INTO router_meta(key, value) "
+                    "VALUES ('move_seq', 0)")
+
+    @staticmethod
+    def _read_ledger_identity(counter):
+        with counter._db() as db:
+            return counter._identity_value(db)
+
+    def _validate_initial_conformance(self):
+        """Every active label must be managed and routed to this shard."""
+        for name, counter, _real_path in self._shard_items:
+            # A write transaction is the explicit "both ledgers writable"
+            # check required at first registration; it only reads here.
+            with counter._db(write=True) as sdb:
+                labels = [row[0] for row in
+                          sdb.execute('SELECT label FROM counters')]
+            for label in labels:
+                try:
+                    namespace, _suffix = _split_managed_label(label)
+                except ValueError as exc:
+                    raise ValueError(
+                        'existing active label %r on shard %r does not fit '
+                        'the namespace/suffix rule: %s'
+                        % (label, name, exc)) from exc
+                owner = self._initial_routes.get(namespace)
+                if owner is None:
+                    raise ValueError(
+                        'existing active label %r on shard %r uses namespace '
+                        '%r absent from the initial routes'
+                        % (label, name, namespace))
+                if owner != name:
+                    raise ValueError(
+                        'existing active label %r belongs to namespace %r, '
+                        'whose initial route points at shard %r, not %r'
+                        % (label, namespace, owner, name))
+
+    def _reopen_reconcile(self, rdb):
+        stored_routes = dict(rdb.execute(
+            'SELECT namespace, shard_name FROM router_routes'))
+        stored_shards = {
+            row[0]: (row[1], row[2], row[3])
+            for row in rdb.execute(
+                'SELECT name, target_identity, target_path, shard_limit '
+                'FROM router_shards')
+        }
+        provided_names = {name for name, _c, _p in self._shard_items}
+        if set(stored_shards) != provided_names:
+            raise ValueError(
+                'shard name set %r differs from the persisted routing '
+                'configuration %r'
+                % (sorted(provided_names), sorted(stored_shards)))
+        if set(stored_routes) != set(self._initial_routes):
+            raise ValueError(
+                'route namespace set %r differs from the persisted '
+                'configuration %r'
+                % (sorted(self._initial_routes), sorted(stored_routes)))
+        for name, counter, _real_path in self._shard_items:
+            bound_identity, _bound_path, bound_limit = stored_shards[name]
+            actual_identity = self._read_ledger_identity(counter)
+            if actual_identity != bound_identity:
+                # The same shard name now opens a different physical ledger:
+                # the named binding was replaced.
+                raise MoveError(
+                    'shard_conflict',
+                    'shard %r is bound to ledger identity %s but the opened '
+                    'Counter reports %s'
+                    % (name, bound_identity, actual_identity))
+            if counter.limit != bound_limit:
+                raise ValueError(
+                    'shard %r quota %d differs from the persisted binding %d'
+                    % (name, counter.limit, bound_limit))
+        # Note: the persisted route ASSIGNMENTS are authoritative even when
+        # the caller passes the original initial map after a completed move.
+
+    def _bind_shards(self):
+        for name, counter, _real_path in self._shard_items:
+            with counter._db(write=True) as sdb:
+                sdb.execute(
+                    'CREATE TABLE IF NOT EXISTS router_bindings ('
+                    'router_id TEXT PRIMARY KEY, '
+                    'router_path TEXT NOT NULL, '
+                    'shard_name TEXT NOT NULL) WITHOUT ROWID')
+                rows = sdb.execute(
+                    'SELECT router_id FROM router_bindings').fetchall()
+                for (other_id,) in rows:
+                    if other_id != self.router_identity:
+                        raise MoveError(
+                            'shard_conflict',
+                            'ledger %r already joins another routing set '
+                            '(router identity %s)' % (counter.path, other_id))
+                sdb.execute(
+                    'INSERT OR REPLACE INTO router_bindings '
+                    '(router_id, router_path, shard_name) VALUES (?, ?, ?)',
+                    (self.router_identity, self.path, name))
+
+    def _reconcile_orphan_shard_rows(self):
+        with self._rdb() as rdb:
+            active_ids = [row[0] for row in
+                          rdb.execute('SELECT move_id FROM router_moves')]
+        for counter in self.shards.values():
+            with counter._db(write=True) as sdb:
+                if active_ids:
+                    marks = ','.join('?' * len(active_ids))
+                    params = tuple(active_ids)
+                    sdb.execute(
+                        'DELETE FROM move_previews WHERE move_id NOT IN (%s)'
+                        % marks, params)
+                    sdb.execute(
+                        'DELETE FROM move_slot_holds WHERE hold_id NOT IN (%s)'
+                        % marks, params)
+                    sdb.execute(
+                        'DELETE FROM router_move_cuts WHERE move_id NOT IN (%s)'
+                        % marks, params)
+                else:
+                    sdb.execute('DELETE FROM move_previews')
+                    sdb.execute('DELETE FROM move_slot_holds')
+                    sdb.execute('DELETE FROM router_move_cuts')
+
+    def _current_move(self, rdb, move_id=None):
+        if move_id is None:
+            return rdb.execute(
+                'SELECT move_id, namespace, source, destination, phase, total '
+                'FROM router_moves LIMIT 1').fetchone()
+        return rdb.execute(
+            'SELECT move_id, namespace, source, destination, phase, total '
+            'FROM router_moves WHERE move_id=?', (move_id,)).fetchone()
+
+    @staticmethod
+    def _status_tuple(rdb, move_id, phase, total):
+        ready = rdb.execute(
+            'SELECT COUNT(*) FROM router_move_members '
+            'WHERE move_id=? AND prepared=1', (move_id,)).fetchone()[0]
+        return move_id, phase, ready, total
+
+    def _next_move_id(self, rdb):
+        current = rdb.execute(
+            "SELECT value FROM router_meta WHERE key='move_seq'").fetchone()[0]
+        move_id = current + 1
+        if move_id > MAX_GENERATION:
+            raise OverflowError('move sequence exhausted')
+        rdb.execute('UPDATE router_meta SET value=? WHERE key=?',
+                    (move_id, 'move_seq'))
+        return move_id
+
+    # ------------------------------------------------------------- read plane
+
+    def owner(self, namespace):
+        """Return the currently published shard name for ``namespace``."""
+        _check_namespace(namespace)
+        with self._rdb() as rdb:
+            row = rdb.execute(
+                'SELECT shard_name FROM router_routes WHERE namespace=?',
+                (namespace,)).fetchone()
+        if row is None:
+            raise ValueError('namespace %r is not managed by this router'
+                             % namespace)
+        return row[0]
+
+    def move_status(self):
+        """Return ``None`` or ``(move_id, phase, ready, total)``."""
+        with self._rdb() as rdb:
+            move = self._current_move(rdb)
+            if move is None:
+                return None
+            move_id, _ns, _src, _dst, phase, total = move
+            return self._status_tuple(rdb, move_id, phase, total)
+
+    def begin_scrape(self, shard, *, after_cut=None):
+        """Open a Counter frame on ``shard`` through the router gate.
+
+        Paused (``MoveError('move_in_progress')``) while a move is active;
+        frames already opened directly or through this gate keep being read
+        and acknowledged through their Counter handles.
+        """
+        if shard not in self.shards:
+            raise ValueError('unknown shard: %r' % (shard,))
+        with self._rdb() as rdb:
+            move = self._current_move(rdb)
+        if move is not None:
+            raise MoveError('move_in_progress',
+                           'a namespace move is in progress; scrape opening '
+                           'is paused until it finishes or is cancelled')
+        return self.shards[shard].begin_scrape(after_cut=after_cut)
+
+    # -------------------------------------------------------------- observe
+
+    def observe(self, label, increment=1):
+        """Route one managed observation.
+
+        Returns ``(published_shard, generation_or_none)``; the second item
+        is the actual active generation that received the observation, or
+        None when it wrote the shared overflow.  A count ceiling violation
+        raises OverflowError and rolls the whole observation back -- counts,
+        previews, preparations, generations and diagnostic weights are all
+        untouched.
+        """
+        namespace, _suffix = _split_managed_label(label)
+        if not _strict_int(increment) or not 1 <= increment <= MAX_COUNT:
+            raise ValueError('invalid increment')
+
+        # The router write lock serializes the routing decision (and thus the
+        # cut window of finish_move) across threads and processes.
+        with self._rdb(write=True) as rdb:
+            routes = dict(rdb.execute(
+                'SELECT namespace, shard_name FROM router_routes'))
+            published = routes.get(namespace)
+            if published is None:
+                raise ValueError(
+                    'namespace %r is not managed by this router' % namespace)
+
+            move = self._current_move(rdb)
+            target_name = published
+            force_overflow = False
+            preview_refresh = None  # (destination_shard, move_id, label)
+
+            if move is not None and move[1] == namespace:
+                move_id, _mns, source_name, destination_name, phase, _total = move
+                # Until finish publishes the new route the moving namespace is
+                # still externally served by its source shard and the original
+                # generation.
+                target_name = source_name
+                member = rdb.execute(
+                    'SELECT 1 FROM router_move_members '
+                    'WHERE move_id=? AND label=?',
+                    (move_id, label)).fetchone()
+                if member is None:
+                    # A label of the moving namespace that was not in the
+                    # fixed batch can only enter the source overflow while
+                    # the move is open.
+                    force_overflow = True
+                else:
+                    preview_refresh = (destination_name, move_id, label)
+
+            counter = self.shards[target_name]
+            with counter._db(write=True) as sdb:
+                admitted = counter._observe_in_tx(
+                    sdb, label, increment, force_overflow=force_overflow)
+                if admitted is None:
+                    generation = None
+                    new_count = None
+                else:
+                    generation, new_count = sdb.execute(
+                        'SELECT generation, count FROM counters WHERE label=?',
+                        (label,)).fetchone()
+
+            # The source commit is public before the read-model preview is
+            # refreshed; a rejected (overflowing) observation raised above and
+            # never reaches this point, so previews never move backwards.
+            if preview_refresh is not None and new_count is not None:
+                destination_name, move_id, _label = preview_refresh
+                with self.shards[destination_name]._db(write=True) as ddb:
+                    ddb.execute(
+                        'UPDATE move_previews SET count=? '
+                        'WHERE move_id=? AND label=?',
+                        (new_count, move_id, label))
+
+            return target_name, generation
+
+    # ------------------------------------------------------------- the move
+
+    def begin_move(self, namespace, destination):
+        """Fix the batch and reserve the destination slots; return move id.
+
+        The batch is every active ``namespace/*`` label on the source at this
+        instant, with its original generation and ledger identity, sorted by
+        UTF-8 byte order (at most 256).  A rejected call changes nothing.
+        """
+        _check_namespace(namespace)
+        if not isinstance(destination, str) or not destination:
+            raise ValueError('destination must be a shard name')
+
+        with self._rdb(write=True) as rdb:
+            routes = dict(rdb.execute(
+                'SELECT namespace, shard_name FROM router_routes'))
+            source = routes.get(namespace)
+            if source is None:
+                raise ValueError('namespace %r is not managed by this router'
+                                 % namespace)
+            if destination not in self.shards:
+                raise ValueError('destination shard %r is not one of the two '
+                                 'bound shards' % destination)
+            if destination == source:
+                raise ValueError('destination must differ from the current '
+                                 'published shard %r' % source)
+            if self._current_move(rdb) is not None:
+                raise MoveError('move_in_progress',
+                                'this router already has an active move')
+
+            source_counter = self.shards[source]
+            with source_counter._db() as sdb:
+                source_identity = source_counter._identity_value(sdb)
+                active_rows = sdb.execute(
+                    'SELECT label, generation, count FROM counters').fetchall()
+
+            prefix = namespace + MANAGED_LABEL_SEP
+            members = [
+                (label, generation, count)
+                for label, generation, count in active_rows
+                if label.startswith(prefix)
+            ]
+            members.sort(key=lambda item: item[0].encode('utf-8'))
+            total = len(members)
+            if total > MOVE_MAX_MEMBERS:
+                raise MoveError(
+                    'too_many_members',
+                    'namespace %r has %d active labels; the batch limit is %d'
+                    % (namespace, total, MOVE_MAX_MEMBERS))
+
+            destination_counter = self.shards[destination]
+            with destination_counter._db() as ddb:
+                dest_limit = ddb.execute(
+                    'SELECT series_limit FROM policy WHERE id=1').fetchone()[0]
+                dest_active = ddb.execute(
+                    'SELECT COUNT(*) FROM counters').fetchone()[0]
+                dest_held = ddb.execute(
+                    'SELECT COALESCE(SUM(reserved_slots), 0) '
+                    'FROM move_slot_holds').fetchone()[0]
+            free_slots = dest_limit - dest_active - dest_held
+            if free_slots < total:
+                raise MoveError(
+                    'no_capacity',
+                    'destination shard %r has %d free slot(s) but the whole '
+                    'batch needs %d reserved slot(s) (limit=%d active=%d '
+                    'held=%d)'
+                    % (destination, max(0, free_slots), total, dest_limit,
+                       dest_active, dest_held))
+
+            move_id = self._next_move_id(rdb)
+            rdb.execute(
+                'INSERT INTO router_moves '
+                '(move_id, namespace, source, destination, phase, total) '
+                'VALUES (?, ?, ?, ?, ?, ?)',
+                (move_id, namespace, source, destination,
+                 MOVE_PHASE_PREPARING, total))
+            for ordinal, (label, generation, _count) in enumerate(members):
+                rdb.execute(
+                    'INSERT INTO router_move_members '
+                    '(move_id, label, ord, source_generation, '
+                    'source_identity, prepared) VALUES (?, ?, ?, ?, ?, 0)',
+                    (move_id, label, ordinal, generation, source_identity))
+
+            # The reservation is persisted in the destination ledger itself
+            # and commits before the router transaction publishes the move;
+            # construction-time orphan reconciliation covers a crash between
+            # the two commits.
+            with destination_counter._db(write=True) as ddb:
+                ddb.execute(
+                    'INSERT INTO move_slot_holds (hold_id, reserved_slots) '
+                    'VALUES (?, ?)', (move_id, total))
+            return move_id
+
+    def step_move(self, move_id, limit=32):
+        """Prepare up to ``limit`` items (preparing) or undo them (cancelling).
+
+        In ``'preparing'`` items are taken in UTF-8 byte order; each prepared
+        item gets a live target preview row.  In ``'cancelling'`` prepared
+        items are undone in reverse preparation order; the step that clears
+        the last prepared item removes the preview/reservation/move state and
+        returns ``None``.  Otherwise the fresh ``move_status()`` tuple is
+        returned.
+        """
+        _check_positive_int64(move_id, 'move_id')
+        if not _strict_int(limit) or \
+                not MOVE_STEP_LIMIT_MIN <= limit <= MOVE_STEP_LIMIT_MAX:
+            raise ValueError('limit must be an integer in %d..%d (booleans '
+                             'are rejected)'
+                             % (MOVE_STEP_LIMIT_MIN, MOVE_STEP_LIMIT_MAX))
+
+        with self._rdb(write=True) as rdb:
+            move = self._current_move(rdb, move_id)
+            if move is None:
+                raise MoveError('unknown_move',
+                                'move id %d is not the current move' % move_id)
+            move_id, namespace, source_name, destination_name, phase, total = move
+            source = self.shards[source_name]
+            destination = self.shards[destination_name]
+
+            if phase == MOVE_PHASE_PREPARING:
+                candidates = rdb.execute(
+                    'SELECT label, ord FROM router_move_members '
+                    'WHERE move_id=? AND prepared=0', (move_id,)).fetchall()
+                candidates.sort(key=lambda row: row[1])
+                for label, _ord in candidates[:limit]:
+                    with source._db() as sdb:
+                        row = sdb.execute(
+                            'SELECT generation, count FROM counters '
+                            'WHERE label=?', (label,)).fetchone()
+                    if row is None:
+                        # The fixed batch member must still be active on the
+                        # source; managed writes never remove it pre-cut.
+                        raise MoveError('not_ready',
+                                        'selected label %r is no longer active '
+                                        'on source shard %r'
+                                        % (label, source_name))
+                    source_generation, current_count = row
+                    with destination._db(write=True) as ddb:
+                        ddb.execute(
+                            'INSERT INTO move_previews '
+                            '(move_id, label, source_generation, count) '
+                            'VALUES (?, ?, ?, ?) '
+                            'ON CONFLICT(move_id, label) DO UPDATE SET '
+                            'source_generation=excluded.source_generation, '
+                            'count=excluded.count',
+                            (move_id, label, source_generation, current_count))
+                    rdb.execute(
+                        'UPDATE router_move_members SET prepared=1 '
+                        'WHERE move_id=? AND label=?', (move_id, label))
+                return self._status_tuple(
+                    rdb, move_id, MOVE_PHASE_PREPARING, total)
+
+            # Cancelling: undo prepared items in reverse preparation order.
+            prepared = rdb.execute(
+                'SELECT label, ord FROM router_move_members '
+                'WHERE move_id=? AND prepared=1', (move_id,)).fetchall()
+            prepared.sort(key=lambda row: row[1], reverse=True)
+            for label, _ord in prepared[:limit]:
+                with destination._db(write=True) as ddb:
+                    ddb.execute(
+                        'DELETE FROM move_previews '
+                        'WHERE move_id=? AND label=?', (move_id, label))
+                rdb.execute(
+                    'UPDATE router_move_members SET prepared=0 '
+                    'WHERE move_id=? AND label=?', (move_id, label))
+
+            remaining = rdb.execute(
+                'SELECT COUNT(*) FROM router_move_members '
+                'WHERE move_id=? AND prepared=1', (move_id,)).fetchone()[0]
+            if remaining == 0:
+                # Final cancel step: clear every preview, release the whole
+                # destination reservation and drop all move metadata.  The
+                # original route and source generations/counts are untouched.
+                with destination._db(write=True) as ddb:
+                    ddb.execute('DELETE FROM move_previews WHERE move_id=?',
+                                (move_id,))
+                    ddb.execute(
+                        'DELETE FROM move_slot_holds WHERE hold_id=?',
+                        (move_id,))
+                    ddb.execute(
+                        'DELETE FROM router_move_cuts WHERE move_id=?',
+                        (move_id,))
+                rdb.execute('DELETE FROM router_move_members WHERE move_id=?',
+                            (move_id,))
+                rdb.execute('DELETE FROM router_moves WHERE move_id=?',
+                            (move_id,))
+                return None
+
+            return self._status_tuple(
+                rdb, move_id, MOVE_PHASE_CANCELLING, total)
+
+    def cancel_move(self, move_id):
+        """Move the current move into ``'cancelling'`` (idempotent).
+
+        Repeated calls keep the same progress; the actual item undo happens
+        through ``step_move``.  Returns the fresh ``move_status()`` tuple.
+        """
+        _check_positive_int64(move_id, 'move_id')
+        with self._rdb(write=True) as rdb:
+            move = self._current_move(rdb, move_id)
+            if move is None:
+                raise MoveError('unknown_move',
+                                'move id %d is not the current move' % move_id)
+            _move_id, _ns, _src, _dst, phase, _total = move
+            if phase == MOVE_PHASE_PREPARING:
+                rdb.execute(
+                    "UPDATE router_moves SET phase=? WHERE move_id=?",
+                    (MOVE_PHASE_CANCELLING, move_id))
+        return self.move_status()
+
+    # --------------------------------------------------------------- finish
+
+    def _check_finish_sequences(self, source, destination, total):
+        with closing(sqlite3.connect(source.path, timeout=2)) as conn:
+            conn.execute('PRAGMA busy_timeout=2000')
+            source_frame_seq = conn.execute(
+                "SELECT value FROM meta WHERE key='frame_seq'").fetchone()[0]
+        with closing(sqlite3.connect(destination.path, timeout=2)) as conn:
+            conn.execute('PRAGMA busy_timeout=2000')
+            destination_frame_seq = conn.execute(
+                "SELECT value FROM meta WHERE key='frame_seq'").fetchone()[0]
+            destination_gen_seq = conn.execute(
+                "SELECT value FROM meta WHERE key='gen_seq'").fetchone()[0]
+        # Each shard must consume one frame id for the skipped breakpoint and
+        # still be able to allocate the next real frame id afterwards.
+        if source_frame_seq + 2 > MAX_GENERATION or \
+                destination_frame_seq + 2 > MAX_GENERATION or \
+                destination_gen_seq + total > MAX_GENERATION:
+            raise MoveError(
+                'sequence_exhausted',
+                'not enough frame/generation ids remain for the cut '
+                '(source frame_seq=%d, destination frame_seq=%d, '
+                'destination gen_seq=%d, batch=%d)'
+                % (source_frame_seq, destination_frame_seq,
+                   destination_gen_seq, total))
+
+    def _cut_source(self, source, move_id, labels):
+        """Delete the batch from the source and skip one source frame id.
+
+        Idempotent via ``router_move_cuts``: a retry after a crash reuses the
+        captured count snapshot instead of touching the already-deleted rows.
+        Returns ``{label: {'generation': g, 'count': c}}``.
+        """
+        with source._db(write=True) as sdb:
+            marker = sdb.execute(
+                'SELECT payload FROM router_move_cuts WHERE move_id=?',
+                (move_id,)).fetchone()
+            if marker is not None:
+                return json.loads(marker[0])
+
+            snapshot = {}
+            for label in labels:
+                row = sdb.execute(
+                    'SELECT generation, count FROM counters WHERE label=?',
+                    (label,)).fetchone()
+                if row is None:
+                    raise MoveError(
+                        'not_ready',
+                        'selected label %r is missing from the source ledger'
+                        % label)
+                snapshot[label] = {'generation': row[0], 'count': row[1]}
+
+            # Consume one frame id without materializing a frame: the next
+            # begin_scrape on this ledger allocates frame_seq+2, so the
+            # physical frame pair straddling the move has a gap of one id.
+            source._next_sequence(sdb, 'frame_seq')
+            for label in labels:
+                sdb.execute('DELETE FROM counters WHERE label=?', (label,))
+            sdb.execute(
+                'INSERT INTO router_move_cuts (move_id, stage, payload) '
+                'VALUES (?, ?, ?)',
+                (move_id, 'source_cut',
+                 json.dumps(snapshot, ensure_ascii=False)))
+            return snapshot
+
+    def _cut_destination(self, destination, move_id, snapshot):
+        """Insert the batch under fresh destination generations.
+
+        Carries the full cumulative counts captured at the source cut; the
+        destination generations are newly allocated from the destination
+        library's monotonic sequence and never reuse source identities.  The
+        reservation hold and preview rows are removed in the same
+        transaction, and one destination frame id is skipped.  Idempotent
+        via the destination cut marker.
+        """
+        with destination._db(write=True) as ddb:
+            marker = ddb.execute(
+                'SELECT 1 FROM router_move_cuts WHERE move_id=?',
+                (move_id,)).fetchone()
+            if marker is None:
+                for label, info in snapshot.items():
+                    new_generation = destination._next_sequence(
+                        ddb, 'gen_seq')
+                    ddb.execute(
+                        'INSERT INTO counters (label, count, generation) '
+                        'VALUES (?, ?, ?)',
+                        (label, info['count'], new_generation))
+                ddb.execute(
+                    'DELETE FROM move_slot_holds WHERE hold_id=?', (move_id,))
+                ddb.execute(
+                    'DELETE FROM move_previews WHERE move_id=?', (move_id,))
+                destination._next_sequence(ddb, 'frame_seq')
+                ddb.execute(
+                    'INSERT INTO router_move_cuts (move_id, stage, payload) '
+                    'VALUES (?, ?, NULL)',
+                    (move_id, 'destination_cut'))
+
+    def _delete_cut_markers(self, move_id):
+        for counter in self.shards.values():
+            with counter._db(write=True) as db:
+                db.execute(
+                    'DELETE FROM router_move_cuts WHERE move_id=?', (move_id,))
+
+    def finish_move(self, move_id):
+        """Publish the route switch and perform the atomic three-ledger cut.
+
+        Requires every member prepared and cancellation not started; otherwise
+        ``MoveError('not_ready')``.  Sequence exhaustion raises
+        ``MoveError('sequence_exhausted')`` before any mutation and leaves the
+        move in flight and cancellable.  The cut is a crash-resumable saga:
+        re-calling the same id after a process exit resumes from the durable
+        shard cut markers without duplicating counts or generations.
+        Returns the published destination shard name.
+        """
+        _check_positive_int64(move_id, 'move_id')
+        with self._rdb(write=True) as rdb:
+            move = self._current_move(rdb, move_id)
+            if move is None:
+                raise MoveError('unknown_move',
+                                'move id %d is not the current move' % move_id)
+            move_id, namespace, source_name, destination_name, phase, total = move
+            if phase != MOVE_PHASE_PREPARING:
+                raise MoveError('not_ready',
+                                'move %d is already cancelling' % move_id)
+            ready = rdb.execute(
+                'SELECT COUNT(*) FROM router_move_members '
+                'WHERE move_id=? AND prepared=1', (move_id,)).fetchone()[0]
+            if ready != total:
+                raise MoveError(
+                    'not_ready',
+                    'move %d has %d/%d labels prepared'
+                    % (move_id, ready, total))
+
+            member_rows = rdb.execute(
+                'SELECT label FROM router_move_members '
+                'WHERE move_id=? ORDER BY ord', (move_id,)).fetchall()
+            labels = [row[0] for row in member_rows]
+            source = self.shards[source_name]
+            destination = self.shards[destination_name]
+
+            # All sequence headroom checks happen before the first mutation.
+            self._check_finish_sequences(source, destination, total)
+
+            # Cut order: source capture+delete first (the counts are fixed in
+            # the source marker), then destination insert under new gens, then
+            # the single router transaction that publishes the route and drops
+            # the move metadata.  The router write lock is held across the
+            # whole saga, so no router.observe can slip a write between cuts.
+            snapshot = self._cut_source(source, move_id, labels)
+            self._cut_destination(destination, move_id, snapshot)
+
+            rdb.execute(
+                'UPDATE router_routes SET shard_name=? WHERE namespace=?',
+                (destination_name, namespace))
+            rdb.execute(
+                'DELETE FROM router_move_members WHERE move_id=?', (move_id,))
+            rdb.execute('DELETE FROM router_moves WHERE move_id=?', (move_id,))
+
+        # The route switch is committed and the move no longer exists.  Remove
+        # the now-redundant cut markers; a crash here is cleaned by
+        # construction-time orphan reconciliation on the next reopen.
+        self._delete_cut_markers(move_id)
+        return destination_name
